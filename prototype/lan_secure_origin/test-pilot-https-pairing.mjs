@@ -215,7 +215,7 @@ try {
         body: { code: activeSession.code }
       });
       assert.equal(reuseRes.status, 401);
-      assert.equal(reuseRes.json?.error, 'PAIRING_CODE_ALREADY_USED');
+      assert.equal(reuseRes.json?.error, 'PAIRING_CODE_USED');
 
       // TTL expiration: create code, advance clock past codeTtlMs (5000ms), exchange -> 401
       const ttlCreate = await request('https', srv.httpsPort, { method: 'POST', path: '/api/pairing/create' });

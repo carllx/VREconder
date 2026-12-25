@@ -57,35 +57,80 @@ export function checkFfmpegAvailable() {
   return { ok: false, available: false, error: res.error?.message || res.stderr?.trim() || 'ffmpeg not found' };
 }
 
-function generateSyntheticMp4(targetPath, color) {
+const SYNTHETIC_FIXTURE_SPECS = [
+  {
+    name: 'synth_a_warm_v2.mp4',
+    label: 'CLIP A  WARM',
+    accent: 'orange',
+    colorBalance: 'rs=0.55:gs=0.18:bs=-0.50:rm=0.45:gm=0.12:bm=-0.45:rh=0.35:gh=0.08:bh=-0.35'
+  },
+  {
+    name: 'synth_b_cool_v2.mp4',
+    label: 'CLIP B  COOL',
+    accent: 'cyan',
+    colorBalance: 'rs=-0.50:gs=0.12:bs=0.55:rm=-0.45:gm=0.08:bm=0.45:rh=-0.35:gh=0.05:bh=0.35'
+  }
+];
+const LEGACY_SYNTHETIC_FILENAMES = ['synth_alpha.mp4', 'synth_beta.mp4'];
+
+function resolveDrawtextFontPrefix() {
+  const candidates = [
+    'C:/Windows/Fonts/arial.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/System/Library/Fonts/Helvetica.ttc'
+  ];
+  const found = candidates.find((p) => fs.existsSync(p));
+  return found ? `fontfile='${found.replace(/:/g, '\\:')}':` : '';
+}
+
+function generateSyntheticMp4(targetPath, spec) {
+  const fontPrefix = resolveDrawtextFontPrefix();
+  const bgFilter = [
+    `testsrc2=size=1280x720:rate=24:duration=30`,
+    `eq=saturation=0.45`,
+    `colorbalance=${spec.colorBalance}`
+  ].join(',');
+  const filterComplex = [
+    `[0:v]drawbox=x=0:y=692:w=1280:h=28:color=black@0.7:t=fill`,
+    `drawbox=x=40:y=48:w=310:h=90:color=${spec.accent}@0.9:t=fill`,
+    `drawtext=${fontPrefix}text='${spec.label}':x=60:y=76:fontsize=36:fontcolor=black`,
+    `drawtext=${fontPrefix}text='t=%{pts\\:hms}':x=40:y=152:fontsize=30:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw=8[bg];`,
+    `[bg][1:v]overlay=x='(W*t/30)-W':y=694:shortest=1`
+  ].join(',');
+  const filterGraph = filterComplex.replace('[bg];,', '[bg];');
+
   const res = spawnSync(
     'ffmpeg',
     [
       '-v', 'error', '-y',
-      '-f', 'lavfi', '-i', `color=c=${color}:s=64x64:d=0.5:r=24`,
+      '-f', 'lavfi', '-i', bgFilter,
+      '-f', 'lavfi', '-i', `color=c=${spec.accent}:s=1280x24:r=24:d=30`,
       '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono',
+      '-filter_complex', filterGraph,
       '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
       '-c:a', 'aac', '-movflags', '+faststart', '-shortest',
       targetPath
     ],
-    { encoding: 'utf8', timeout: 15000 }
+    { encoding: 'utf8', timeout: 120000 }
   );
   if (res.status !== 0 || !fs.existsSync(targetPath)) {
     throw new Error(`Failed to generate ${path.basename(targetPath)}: ${res.stderr || res.error?.message || 'unknown'}`);
   }
 }
 
-/** Ensures synth_alpha.mp4 and synth_beta.mp4 exist in the isolated media dir. */
+/** Ensures synth_a_warm_v2.mp4 and synth_b_cool_v2.mp4 exist in the isolated media dir. */
 export function ensureSyntheticMediaFixtures(mediaDir, options = {}) {
   fs.mkdirSync(mediaDir, { recursive: true });
-  const specs = [
-    { name: 'synth_alpha.mp4', color: 'black' },
-    { name: 'synth_beta.mp4', color: 'blue' }
-  ];
-  const fixtures = specs.map((spec) => {
+  for (const legacyName of LEGACY_SYNTHETIC_FILENAMES) {
+    const legacyPath = path.join(mediaDir, legacyName);
+    if (fs.existsSync(legacyPath)) {
+      fs.unlinkSync(legacyPath);
+    }
+  }
+  const fixtures = SYNTHETIC_FIXTURE_SPECS.map((spec) => {
     const targetPath = path.join(mediaDir, spec.name);
     const exists = fs.existsSync(targetPath) && fs.statSync(targetPath).size > 0;
-    if (!exists || options.forceRegenerate) generateSyntheticMp4(targetPath, spec.color);
+    if (!exists || options.forceRegenerate) generateSyntheticMp4(targetPath, spec);
     return { name: spec.name, path: targetPath, sizeBytes: fs.statSync(targetPath).size };
   });
   return { ok: true, mediaDir, fixtures };

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const DEFAULT_PILOT_INSTANCE_ID = 'vreconder-pilot-trial';
-const DEFAULT_SYNTHETIC_DURATION_SECONDS = 6.0;
+const DEFAULT_SYNTHETIC_DURATION_SECONDS = 30.0;
 
 function normalizeRootPath(dirPath) {
   return path.resolve(dirPath).replace(/\\/g, '/').replace(/\/+$/, '');
@@ -12,7 +12,7 @@ function normalizeRootPath(dirPath) {
 function computeDeterministicOshash(filename, size) {
   return crypto
     .createHash('sha256')
-    .update(`${filename}:${size}`)
+    .update(`v2:${filename}:${size}`)
     .digest('hex')
     .slice(0, 16);
 }
@@ -44,7 +44,7 @@ function listDeterministicMp4Files(mediaDir) {
  * @param {object} options
  * @param {string} options.mediaDir
  * @param {string} [options.instanceId='vreconder-pilot-trial']
- * @param {number} [options.defaultDurationSeconds=6.0]
+ * @param {number} [options.defaultDurationSeconds=30.0]
  * @returns {{ stashSnapshotProvider: () => object, rootAvailability: object, instanceId: string }}
  */
 export function createPilotSyntheticCatalogProvider({
@@ -75,7 +75,7 @@ export function createPilotSyntheticCatalogProvider({
       const oshash = computeDeterministicOshash(fileInfo.filename, fileInfo.size);
       const title = path.basename(fileInfo.filename, path.extname(fileInfo.filename));
       return {
-        id: `pilot-scene-${ordinal}`,
+        id: `pilot-scene-v2-${ordinal}`,
         title,
         o_counter: 0,
         play_count: 0,
@@ -83,7 +83,7 @@ export function createPilotSyntheticCatalogProvider({
         last_played_at: null,
         files: [
           {
-            id: `pilot-file-${ordinal}`,
+            id: `pilot-file-v2-${ordinal}`,
             path: `${normalizedRoot}/${fileInfo.filename}`,
             basename: fileInfo.filename,
             size: fileInfo.size,

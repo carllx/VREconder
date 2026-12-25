@@ -148,7 +148,7 @@ export function createLanAuthService({
 
     if (typeof code !== 'string' || code.trim().length === 0) {
       failedAttemptsByIp.set(ipKey, attempts + 1);
-      return { allowed: false, statusCode: 401, reason: 'INVALID_PAIRING_CODE', actorRole: decision.actorRole };
+      return { allowed: false, statusCode: 401, reason: 'PAIRING_CODE_INVALID', actorRole: decision.actorRole };
     }
 
     const candidateHash = sha256Buffer(code.trim().toUpperCase());
@@ -162,9 +162,9 @@ export function createLanAuthService({
     if (!matchedRecord || matchedRecord.used || matchedRecord.expiresAt <= now) {
       failedAttemptsByIp.set(ipKey, attempts + 1);
       const reason = !matchedRecord
-        ? 'INVALID_PAIRING_CODE'
+        ? 'PAIRING_CODE_INVALID'
         : matchedRecord.used
-          ? 'PAIRING_CODE_ALREADY_USED'
+          ? 'PAIRING_CODE_USED'
           : 'PAIRING_CODE_EXPIRED';
       return { allowed: false, statusCode: 401, reason, actorRole: decision.actorRole };
     }

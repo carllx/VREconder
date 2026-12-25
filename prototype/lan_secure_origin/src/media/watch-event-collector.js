@@ -35,6 +35,12 @@ function generateId(prefix) {
   return `${prefix}-${Date.now()}-${rand}`;
 }
 
+const MEDIA_TIME_TOLERANCE_MS = 100;
+
+function isDocHidden(doc) {
+  return Boolean(doc && (doc.hidden === true || doc.visibilityState === 'hidden'));
+}
+
 export class WatchEventCollector {
   constructor(options = {}) {
     this.enabled = options.enabled === true;
@@ -60,6 +66,11 @@ export class WatchEventCollector {
     this._windowObj = options.windowObj !== undefined
       ? options.windowObj
       : (typeof window !== 'undefined' ? window : null);
+    this._documentObj = options.documentObj !== undefined
+      ? options.documentObj
+      : (this._windowObj && this._windowObj.document
+          ? this._windowObj.document
+          : (typeof document !== 'undefined' ? document : null));
 
     // Current stream state
     this.assetId = null;
@@ -73,17 +84,24 @@ export class WatchEventCollector {
     this.isPaused = false;
     this.isSeeking = false;
     this.isStalled = false;
+    this.isHidden = isDocHidden(this._documentObj);
 
     this._lastActiveAtMs = null;
     this._lastEmittedTickAtMs = null;
+    this._lastMediaTimeSec = null;
+    this._pendingActiveMs = 0;
 
     // Bounded retry buffer of { event, attempts }
     this._queue = [];
     this._flushPromise = null;
     this._lifecycleBound = false;
+    this._visibilityBound = false;
 
     this._onPageHide = () => {
       this.close({ keepalive: true });
+    };
+    this._onVisibilityChange = () => {
+      this._handleVisibilityChange();
     };
 
     if (this.enabled) {
@@ -92,21 +110,53 @@ export class WatchEventCollector {
   }
 
   _bindLifecycleListeners() {
-    if (this._lifecycleBound || !this._windowObj || typeof this._windowObj.addEventListener !== 'function') {
-      return;
+    if (!this._lifecycleBound && this._windowObj && typeof this._windowObj.addEventListener === 'function') {
+      this._windowObj.addEventListener('pagehide', this._onPageHide);
+      this._windowObj.addEventListener('beforeunload', this._onPageHide);
+      this._lifecycleBound = true;
     }
-    this._windowObj.addEventListener('pagehide', this._onPageHide);
-    this._windowObj.addEventListener('beforeunload', this._onPageHide);
-    this._lifecycleBound = true;
+    if (!this._visibilityBound && this._documentObj && typeof this._documentObj.addEventListener === 'function') {
+      this._documentObj.addEventListener('visibilitychange', this._onVisibilityChange);
+      this._visibilityBound = true;
+    }
   }
 
   _unbindLifecycleListeners() {
-    if (!this._lifecycleBound || !this._windowObj || typeof this._windowObj.removeEventListener !== 'function') {
+    if (this._lifecycleBound && this._windowObj && typeof this._windowObj.removeEventListener === 'function') {
+      this._windowObj.removeEventListener('pagehide', this._onPageHide);
+      this._windowObj.removeEventListener('beforeunload', this._onPageHide);
+      this._lifecycleBound = false;
+    }
+    if (this._visibilityBound && this._documentObj && typeof this._documentObj.removeEventListener === 'function') {
+      this._documentObj.removeEventListener('visibilitychange', this._onVisibilityChange);
+      this._visibilityBound = false;
+    }
+  }
+
+  _handleVisibilityChange() {
+    if (!this.enabled || !this._documentObj) return;
+    const now = this._nowFn();
+    const hidden = isDocHidden(this._documentObj);
+    if (hidden) {
+      if (this.isHidden) return;
+      if (this._isActivelyPlaying()) {
+        this._flushPendingActiveTick(now);
+      }
+      this.isHidden = true;
+      this._lastActiveAtMs = null;
+      this._lastMediaTimeSec = null;
+      this._pendingActiveMs = 0;
       return;
     }
-    this._windowObj.removeEventListener('pagehide', this._onPageHide);
-    this._windowObj.removeEventListener('beforeunload', this._onPageHide);
-    this._lifecycleBound = false;
+
+    if (!this.isHidden) return;
+    this.isHidden = false;
+    if (this._isActivelyPlaying()) {
+      this._lastActiveAtMs = now;
+      this._lastEmittedTickAtMs = now;
+      this._lastMediaTimeSec = null;
+      this._pendingActiveMs = 0;
+    }
   }
 
   destroy() {
@@ -114,14 +164,25 @@ export class WatchEventCollector {
   }
 
   _isActivelyPlaying() {
-    return this.isOpen && this.isPlaying && !this.isPaused && !this.isSeeking && !this.isStalled;
+    return this.isOpen && this.isPlaying && !this.isPaused && !this.isSeeking && !this.isStalled && !this.isHidden;
+  }
+
+  _resetActiveTiming(now = null) {
+    this._lastActiveAtMs = now;
+    if (now !== null) {
+      this._lastEmittedTickAtMs = now;
+    }
+    this._lastMediaTimeSec = null;
+    this._pendingActiveMs = 0;
   }
 
   _consumeActiveDelta(now) {
     if (!this._isActivelyPlaying() || this._lastActiveAtMs === null) {
       return 0;
     }
-    const delta = Math.max(0, Math.round(now - this._lastActiveAtMs));
+    const tailMs = Math.max(0, Math.round(now - this._lastActiveAtMs));
+    const delta = this._pendingActiveMs + tailMs;
+    this._pendingActiveMs = 0;
     this._lastActiveAtMs = now;
     this.activeWatchMs += delta;
     return delta;
@@ -188,8 +249,11 @@ export class WatchEventCollector {
     this.isPaused = false;
     this.isSeeking = false;
     this.isStalled = false;
+    this.isHidden = isDocHidden(this._documentObj);
     this._lastActiveAtMs = null;
     this._lastEmittedTickAtMs = null;
+    this._lastMediaTimeSec = null;
+    this._pendingActiveMs = 0;
 
     return this._emit(WATCH_EVENT_TYPE.OPEN, now);
   }
@@ -218,26 +282,71 @@ export class WatchEventCollector {
     this.isPlaying = true;
     this.isPaused = false;
     if (this._isActivelyPlaying()) {
-      this._lastActiveAtMs = now;
-      this._lastEmittedTickAtMs = now;
+      this._resetActiveTiming(now);
     }
     return this._emit(WATCH_EVENT_TYPE.PLAY, now);
   }
 
-  onTimeUpdate(_currentTime) {
+  onTimeUpdate(currentTime) {
     if (!this.enabled || !this._isActivelyPlaying()) return null;
     const now = this._nowFn();
     if (this._lastEmittedTickAtMs === null) {
       this._lastEmittedTickAtMs = now;
-      if (this._lastActiveAtMs === null) this._lastActiveAtMs = now;
-      return null;
     }
+    if (this._lastActiveAtMs === null) {
+      this._lastActiveAtMs = now;
+    }
+
+    const wallDeltaMs = Math.max(0, Math.round(now - this._lastActiveAtMs));
+
+    if (currentTime === undefined) {
+      // Legacy no-argument call path for unit tests
+      this._pendingActiveMs += wallDeltaMs;
+      this._lastActiveAtMs = now;
+    } else if (typeof currentTime !== 'number' || !Number.isFinite(currentTime) || currentTime < 0) {
+      // Invalid numeric sample: consume wall window as 0ms so it cannot inflate later
+      this._lastActiveAtMs = now;
+      return null;
+    } else {
+      let deltaMs = 0;
+      if (this._lastMediaTimeSec === null) {
+        if (currentTime > 0) {
+          deltaMs = Math.min(wallDeltaMs, Math.round(currentTime * 1000) + MEDIA_TIME_TOLERANCE_MS);
+        }
+      } else if (currentTime > this._lastMediaTimeSec) {
+        const deltaMediaSec = currentTime - this._lastMediaTimeSec;
+        deltaMs = Math.min(wallDeltaMs, Math.round(deltaMediaSec * 1000) + MEDIA_TIME_TOLERANCE_MS);
+      } else if (currentTime < this._lastMediaTimeSec) {
+        if (
+          !this.isSeeking &&
+          typeof this.durationSeconds === 'number' &&
+          Number.isFinite(this.durationSeconds) &&
+          this.durationSeconds > 0
+        ) {
+          const loopDeltaSec = (this.durationSeconds - this._lastMediaTimeSec) + currentTime;
+          if (loopDeltaSec > 0) {
+            const maxLoopMs = Math.round(wallDeltaMs * 1.5);
+            deltaMs = Math.min(maxLoopMs, Math.round(loopDeltaSec * 1000));
+          }
+        }
+      }
+      // If currentTime === _lastMediaTimeSec (frozen/stalled), deltaMs stays 0
+      this._lastMediaTimeSec = currentTime;
+      this._lastActiveAtMs = now;
+      this._pendingActiveMs += deltaMs;
+    }
+
     if (now - this._lastEmittedTickAtMs < this.tickIntervalMs) {
       return null;
     }
-    const delta = this._consumeActiveDelta(now);
+    if (this._pendingActiveMs <= 0) {
+      this._lastEmittedTickAtMs = now;
+      return null;
+    }
+    const delta = this._pendingActiveMs;
+    this._pendingActiveMs = 0;
+    this.activeWatchMs += delta;
     this._lastEmittedTickAtMs = now;
-    if (delta <= 0) return null;
     return this._emit(WATCH_EVENT_TYPE.WATCH_TICK, now, { extra: { activeDeltaMs: delta } });
   }
 
@@ -249,7 +358,7 @@ export class WatchEventCollector {
     }
     this.isPaused = true;
     this.isPlaying = false;
-    this._lastActiveAtMs = null;
+    this._resetActiveTiming(null);
     return this._emit(WATCH_EVENT_TYPE.PAUSE, now);
   }
 
@@ -260,7 +369,7 @@ export class WatchEventCollector {
       this._flushPendingActiveTick(now);
     }
     this.isSeeking = true;
-    this._lastActiveAtMs = null;
+    this._resetActiveTiming(null);
     return this._emit(WATCH_EVENT_TYPE.SEEK_START, now);
   }
 
@@ -269,8 +378,7 @@ export class WatchEventCollector {
     const now = this._nowFn();
     this.isSeeking = false;
     if (this._isActivelyPlaying()) {
-      this._lastActiveAtMs = now;
-      this._lastEmittedTickAtMs = now;
+      this._resetActiveTiming(now);
     }
     return this._emit(WATCH_EVENT_TYPE.SEEK_END, now);
   }
@@ -282,7 +390,7 @@ export class WatchEventCollector {
       this._flushPendingActiveTick(now);
     }
     this.isStalled = true;
-    this._lastActiveAtMs = null;
+    this._resetActiveTiming(null);
     return this._emit(WATCH_EVENT_TYPE.STALL_START, now);
   }
 
@@ -291,8 +399,7 @@ export class WatchEventCollector {
     const now = this._nowFn();
     this.isStalled = false;
     if (this._isActivelyPlaying()) {
-      this._lastActiveAtMs = now;
-      this._lastEmittedTickAtMs = now;
+      this._resetActiveTiming(now);
     }
     return this._emit(WATCH_EVENT_TYPE.STALL_END, now);
   }
@@ -305,7 +412,7 @@ export class WatchEventCollector {
     this.isPaused = false;
     this.isSeeking = false;
     this.isStalled = false;
-    this._lastActiveAtMs = null;
+    this._resetActiveTiming(null);
     return this._emit(WATCH_EVENT_TYPE.ENDED, now, {
       extra: delta > 0 ? { activeDeltaMs: delta } : {}
     });
@@ -320,7 +427,7 @@ export class WatchEventCollector {
     this.isPaused = false;
     this.isSeeking = false;
     this.isStalled = false;
-    this._lastActiveAtMs = null;
+    this._resetActiveTiming(null);
     return this._emit(WATCH_EVENT_TYPE.CLOSE, now, {
       extra: delta > 0 ? { activeDeltaMs: delta } : {},
       keepalive

@@ -10,6 +10,7 @@ import {
   createLanAuthService,
   createIsolatedTestServer
 } from './src/server/lan-auth-middleware.mjs';
+import { createPilotRouter } from './src/server/pilot-router.mjs';
 
 let passed = 0;
 let failed = 0;
@@ -165,7 +166,7 @@ await test('2. Pairing code expiration, single-use enforcement, and rate limitin
     assert.equal(ex1.status, 200);
     assert.equal(ex1.json.paired, true);
 
-    // Single-use: second exchange with same code fails with 401
+    // Single-use: second exchange with same code fails with 401 PAIRING_CODE_USED
     const ex1Replay = await httpRequest(port, {
       method: 'POST',
       path: '/api/pairing/exchange',
@@ -173,6 +174,7 @@ await test('2. Pairing code expiration, single-use enforcement, and rate limitin
       body: { code: c1.json.code }
     });
     assert.equal(ex1Replay.status, 401);
+    assert.equal(ex1Replay.json.error, 'PAIRING_CODE_USED');
 
     // Expiration: create code 2, advance clock past TTL
     const c2 = await httpRequest(port, { method: 'POST', path: '/api/pairing/create' });
@@ -185,6 +187,7 @@ await test('2. Pairing code expiration, single-use enforcement, and rate limitin
       body: { code: c2.json.code }
     });
     assert.equal(ex2Expired.status, 401);
+    assert.equal(ex2Expired.json.error, 'PAIRING_CODE_EXPIRED');
 
     // Rate limiting after 3 failed attempts from same IP
     const bruteHeaders = { 'x-test-remote-addr': '192.168.1.77' };
@@ -196,6 +199,7 @@ await test('2. Pairing code expiration, single-use enforcement, and rate limitin
         body: { code: 'WRONG-CODE' }
       });
       assert.equal(bad.status, 401);
+      assert.equal(bad.json.error, 'PAIRING_CODE_INVALID');
     }
     const rateLimited = await httpRequest(port, {
       method: 'POST',
@@ -204,6 +208,7 @@ await test('2. Pairing code expiration, single-use enforcement, and rate limitin
       body: { code: 'WRONG-CODE' }
     });
     assert.equal(rateLimited.status, 429);
+    assert.equal(rateLimited.json.error, 'PAIRING_RATE_LIMITED');
   });
 });
 
@@ -453,6 +458,73 @@ await test('8. Legacy route compatibility: /ca.crt allowed without pairing on HT
     assert.equal(deniedResp.status, 403);
     assert.equal(deniedResp.json.reason, 'HEVC_MAIN10_UNSUPPORTED');
   });
+});
+
+await test('9. GET /pair?code=... never auto-consumes code; explicit exchange enforces USED/EXPIRED/RATE_LIMITED', async () => {
+  let now = 1_760_000_000_000;
+  const authService = createLanAuthService({
+    codeTtlMs: 10_000,
+    maxFailedAttemptsPerIp: 2,
+    nowFn: () => now
+  });
+  const router = createPilotRouter({
+    enabled: true,
+    enableTestHeaders: true,
+    testTransport: 'https',
+    authService,
+    historyStore: { recordEvent: () => ({}), toVerifiedHistoryMap: () => ({}), close: () => {} }
+  });
+  const server = http.createServer(async (req, res) => {
+    const urlObj = new URL(req.url, 'http://127.0.0.1');
+    const handled = await router.handlePilotRoutes(req, res, urlObj.pathname, urlObj, true, process.cwd());
+    if (!handled) {
+      res.writeHead(404);
+      res.end('Not Found');
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const phoneIp = { 'x-test-remote-addr': '192.168.1.91', 'x-test-transport': 'https' };
+    const created = await httpRequest(port, { method: 'POST', path: '/api/pairing/create' });
+    assert.equal(created.status, 200);
+    const code = created.json.code;
+
+    // Repeated GET /pair?code=... (preview / refresh) must NOT consume the code
+    for (let i = 0; i < 3; i++) {
+      const page = await httpRequest(port, {
+        path: `/pair?code=${encodeURIComponent(code)}`,
+        headers: phoneIp
+      });
+      assert.equal(page.status, 200);
+      assert.ok(page.text.includes('id="btnPair"'), 'Expected #btnPair button');
+      assert.ok(page.text.includes('Confirm Pairing / 确认配对'), 'Expected Confirm Pairing button label');
+      assert.equal(/if\s*\(\s*urlCode[\s\S]*?submitCode\s*\(/.test(page.text), false, 'Must not auto-submit on load');
+    }
+
+    // Explicit POST /api/pairing/exchange succeeds once
+    const ex1 = await httpRequest(port, {
+      method: 'POST',
+      path: '/api/pairing/exchange',
+      headers: phoneIp,
+      body: { code }
+    });
+    assert.equal(ex1.status, 200);
+    assert.equal(ex1.json.paired, true);
+
+    // Second attempt returns PAIRING_CODE_USED
+    const ex2 = await httpRequest(port, {
+      method: 'POST',
+      path: '/api/pairing/exchange',
+      headers: phoneIp,
+      body: { code }
+    });
+    assert.equal(ex2.status, 401);
+    assert.equal(ex2.json.error, 'PAIRING_CODE_USED');
+  } finally {
+    router.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 console.log(`\n=== SUMMARY: ${passed} passed, ${failed} failed ===`);

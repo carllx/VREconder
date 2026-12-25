@@ -56,8 +56,32 @@ class MockVideoElement {
   pause() { this.paused = true; }
 }
 
+class MockDocument {
+  constructor() {
+    this.hidden = false;
+    this.visibilityState = 'visible';
+    this.listeners = {};
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners[type]) this.listeners[type] = [];
+    this.listeners[type].push(fn);
+  }
+  removeEventListener(type, fn) {
+    if (!this.listeners[type]) return;
+    this.listeners[type] = this.listeners[type].filter(l => l !== fn);
+  }
+  setHidden(hidden) {
+    this.hidden = Boolean(hidden);
+    this.visibilityState = this.hidden ? 'hidden' : 'visible';
+    for (const fn of (this.listeners.visibilitychange || [])) fn({ type: 'visibilitychange' });
+  }
+}
+
 class MockWindow {
-  constructor() { this.listeners = {}; }
+  constructor(documentObj = null) {
+    this.listeners = {};
+    this.document = documentObj;
+  }
   addEventListener(type, fn) {
     if (!this.listeners[type]) this.listeners[type] = [];
     this.listeners[type].push(fn);
@@ -351,6 +375,154 @@ await test('6. Trial threshold helper for >5s, <=5s, and unknown duration (30000
   assert.equal(computeTrialEffectiveThresholdMs(-10), 30000);
   assert.equal(computeTrialEffectiveThresholdMs(NaN), 30000);
   assert.equal(computeTrialEffectiveThresholdMs(Infinity), 30000);
+});
+
+await test('7. Media-time progression: 10s normal play, 10s pause, 30s seek jump, frozen frame = 0ms', async () => {
+  let now = 5_000_000;
+  const { fetchFn, calls } = createMockFetch(() => ({ ok: true, status: 200 }));
+  const collector = new WatchEventCollector({
+    enabled: true,
+    sessionId: 'sess-media-time',
+    tickIntervalMs: 5000,
+    nowFn: () => now,
+    fetchFn,
+    windowObj: new MockWindow()
+  });
+
+  collector.open('4K/movie.mp4', 1, { durationSeconds: 600 });
+  collector.onPlay();
+
+  // 10s normal play (5s + 5s)
+  now += 5000;
+  collector.onTimeUpdate(5);
+  now += 5000;
+  collector.onTimeUpdate(10);
+  assert.equal(collector.activeWatchMs, 10000);
+
+  // 10s pause -> 0ms added
+  collector.onPause();
+  now += 10000;
+  collector.onTimeUpdate(10);
+  assert.equal(collector.activeWatchMs, 10000);
+
+  // Resume, then 30s seek jump -> 0ms added for the jump
+  collector.onPlay();
+  collector.onSeeking();
+  now += 30000;
+  collector.onTimeUpdate(40);
+  collector.onSeeked();
+  assert.equal(collector.activeWatchMs, 10000);
+
+  // Frozen frame (currentTime stays at 40 for 12s) -> 0ms added
+  collector.onTimeUpdate(40);
+  now += 6000;
+  collector.onTimeUpdate(40);
+  now += 6000;
+  collector.onTimeUpdate(40);
+  assert.equal(collector.activeWatchMs, 10000);
+
+  // Legacy no-arg onTimeUpdate() still works when currentTime === undefined
+  now += 5000;
+  collector.onTimeUpdate();
+  assert.equal(collector.activeWatchMs, 15000);
+
+  await collector.flush();
+  const totalDelta = calls.reduce((sum, c) => sum + (c.body.activeDeltaMs || 0), 0);
+  assert.equal(totalDelta, 15000);
+});
+
+await test('8. Continuous loop across durationSeconds (0.5s synthetic clip) & frozen loop guard', async () => {
+  let now = 6_000_000;
+  const { fetchFn, calls } = createMockFetch(() => ({ ok: true, status: 200 }));
+  const collector = new WatchEventCollector({
+    enabled: true,
+    sessionId: 'sess-loop',
+    tickIntervalMs: 500,
+    nowFn: () => now,
+    fetchFn,
+    windowObj: new MockWindow()
+  });
+
+  collector.open('pilot-file-1', 1, { durationSeconds: 0.5 });
+  collector.onPlay();
+
+  // Play 0.0 -> 0.4s (400ms)
+  now += 400;
+  collector.onTimeUpdate(0.4);
+  // Wrap across 0.5s boundary: 0.4 -> 0.5 -> 0.2s = 0.3s (300ms)
+  now += 300;
+  collector.onTimeUpdate(0.2);
+  assert.equal(collector.activeWatchMs, 700);
+
+  // Frozen at 0.2s for 60s (simulating stalled iPhone loop) -> 0ms added
+  for (let i = 0; i < 6; i++) {
+    now += 10000;
+    collector.onTimeUpdate(0.2);
+  }
+  assert.equal(collector.activeWatchMs, 700);
+
+  collector.close();
+  await collector.flush();
+  const totalDelta = calls.reduce((sum, c) => sum + (c.body.activeDeltaMs || 0), 0);
+  assert.equal(totalDelta, 700);
+});
+
+await test('9. Background / lock screen (visibilitychange hidden -> 0ms) & pagehide / reopen restore', async () => {
+  let now = 7_000_000;
+  const mockDoc = new MockDocument();
+  const mockWin = new MockWindow(mockDoc);
+  const { fetchFn, calls } = createMockFetch(() => ({ ok: true, status: 200 }));
+  const collector = new WatchEventCollector({
+    enabled: true,
+    sessionId: 'sess-vis',
+    tickIntervalMs: 5000,
+    nowFn: () => now,
+    fetchFn,
+    windowObj: mockWin
+  });
+
+  collector.open('pilot-file-2', 1, { durationSeconds: 120 });
+  collector.onPlay();
+
+  // 2s active play before screen lock
+  now += 2000;
+  collector.onTimeUpdate(2);
+
+  // Screen locked / tab backgrounded -> flushes 2000ms, ignores 600s hidden time
+  mockDoc.setHidden(true);
+  assert.equal(collector.activeWatchMs, 2000);
+  now += 600_000;
+  collector.onTimeUpdate(2);
+  assert.equal(collector.activeWatchMs, 2000);
+
+  // Unlock / return visible -> resets baseline, 3s more play
+  mockDoc.setHidden(false);
+  now += 3000;
+  collector.onTimeUpdate(5);
+  now += 2000;
+  collector.onTimeUpdate(7);
+  assert.equal(collector.activeWatchMs, 7000);
+
+  // Pagehide closes stream, then page restore reopens new generation cleanly
+  mockWin.emit('pagehide');
+  assert.equal(collector.isOpen, false);
+
+  now += 5000;
+  collector.open('pilot-file-2', 2, { durationSeconds: 120 });
+  assert.equal(collector.activeWatchMs, 0);
+  assert.equal(collector.seq, 1); // OPEN is seq 0
+  collector.onPlay();
+  now += 1500;
+  collector.onTimeUpdate(1.5);
+  collector.close();
+
+  await collector.flush();
+  const gen1Total = calls.filter(c => c.body.generation === 1).reduce((s, c) => s + (c.body.activeDeltaMs || 0), 0);
+  const gen2Total = calls.filter(c => c.body.generation === 2).reduce((s, c) => s + (c.body.activeDeltaMs || 0), 0);
+  assert.equal(gen1Total, 7000);
+  assert.equal(gen2Total, 1500);
+
+  collector.destroy();
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed`);

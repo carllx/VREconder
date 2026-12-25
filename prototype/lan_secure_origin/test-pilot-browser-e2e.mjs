@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,6 +48,48 @@ function computeCertSpkiBase64(certPath) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function httpsGetJson(port, reqPath) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(
+      { hostname: '127.0.0.1', port, path: reqPath, rejectUnauthorized: false },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          try {
+            resolve({ status: res.statusCode, json: JSON.parse(text) });
+          } catch (err) {
+            reject(new Error(`Invalid JSON from ${reqPath} (${res.statusCode}): ${text.slice(0, 120)}`));
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+  });
+}
+
+function captureFrameScreenshots(mediaDir, frameDir) {
+  if (!frameDir) return;
+  fs.mkdirSync(frameDir, { recursive: true });
+  const specs = [
+    { file: 'synth_a_warm_v2.mp4', out: 'video_a_warm.png' },
+    { file: 'synth_b_cool_v2.mp4', out: 'video_b_cool.png' }
+  ];
+  for (const { file, out } of specs) {
+    const srcPath = path.join(mediaDir, file);
+    const outPath = path.join(frameDir, out);
+    const res = spawnSync(
+      'ffmpeg',
+      ['-y', '-ss', '5', '-i', srcPath, '-frames:v', '1', outPath],
+      { encoding: 'utf8', timeout: 30000 }
+    );
+    assert.equal(res.status, 0, `ffmpeg frame capture failed for ${file}: ${res.stderr || ''}`);
+    assert.ok(fs.existsSync(outPath) && fs.statSync(outPath).size > 0, `Missing frame screenshot ${outPath}`);
+    console.log(`   Captured frame screenshot: ${outPath}`);
+  }
 }
 
 async function waitFor(fn, { timeoutMs = 15000, intervalMs = 100, label = 'condition' } = {}) {
@@ -233,10 +276,42 @@ async function openControllerAndCreateCode(cdp, httpsPort, { screenshotPath = nu
   return { targetId, sessionId, code };
 }
 
-async function pairPhoneInContext(cdp, httpsPort, code) {
+async function pairPhoneInContext(cdp, httpsPort, code, { checkReloadAndZeroSessions = false } = {}) {
   const { browserContextId } = await cdp.send('Target.createBrowserContext', {});
   const pairUrl = `https://127.0.0.1:${httpsPort}/pair?code=${encodeURIComponent(code)}`;
   const { targetId, sessionId } = await cdp.openTab(pairUrl, browserContextId);
+
+  const waitPairPage = () => waitFor(async () => {
+    const state = await cdp.eval(
+      sessionId,
+      `(() => {
+        const btn = document.getElementById('btnPair');
+        const rect = btn ? btn.getBoundingClientRect() : null;
+        const style = btn ? getComputedStyle(btn) : null;
+        return {
+          pathname: window.location.pathname,
+          readyState: document.readyState,
+          hasBtn: Boolean(btn),
+          btnVisible: Boolean(rect && rect.width > 0 && rect.height > 0 && style && style.display !== 'none' && style.visibility !== 'hidden')
+        };
+      })()`
+    );
+    return state.pathname === '/pair' && state.readyState === 'complete' && state.hasBtn ? state : null;
+  }, { timeoutMs: 15000, label: 'Phone /pair page load' });
+
+  await waitPairPage();
+
+  if (checkReloadAndZeroSessions) {
+    await cdp.send('Page.reload', {}, sessionId);
+    const reloaded = await waitPairPage();
+    assert.equal(reloaded.pathname, '/pair', 'Reloading /pair?code=... must not auto-redirect to /');
+    assert.equal(reloaded.btnVisible, true, '#btnPair must be visible after reload');
+    const summaryBefore = await httpsGetJson(httpsPort, '/api/pilot/summary');
+    assert.equal(summaryBefore.status, 200);
+    assert.equal(summaryBefore.json.activeSessionsCount, 0, 'GET/reload of /pair must not consume pairing code');
+  }
+
+  await cdp.eval(sessionId, "document.getElementById('btnPair').click()");
 
   await waitFor(async () => {
     const loc = await cdp.eval(
@@ -244,7 +319,7 @@ async function pairPhoneInContext(cdp, httpsPort, code) {
       '({ pathname: window.location.pathname, readyState: document.readyState })'
     );
     return loc.pathname === '/' && loc.readyState === 'complete' ? loc : null;
-  }, { timeoutMs: 15000, label: 'Phone /pair auto-redirect to /' });
+  }, { timeoutMs: 15000, label: 'Phone /pair button click -> redirect to /' });
 
   const queue = await waitFor(async () => {
     const q = await cdp.eval(
@@ -257,15 +332,73 @@ async function pairPhoneInContext(cdp, httpsPort, code) {
   return { browserContextId, targetId, sessionId, queue };
 }
 
+async function getPlayerState(cdp, sessionId) {
+  return cdp.eval(
+    sessionId,
+    `(() => {
+      const v = document.getElementById('sourceVideo');
+      const snap = window.__vrePilot?.getCollectorSnapshot() || null;
+      return {
+        src: v ? v.src : '',
+        paused: v ? v.paused : true,
+        readyState: v ? v.readyState : 0,
+        videoWidth: v ? v.videoWidth : 0,
+        videoHeight: v ? v.videoHeight : 0,
+        currentTime: v ? v.currentTime : 0,
+        duration: v ? v.duration : 0,
+        activeWatchMs: snap ? snap.activeWatchMs : 0
+      };
+    })()`
+  );
+}
+
+async function verifyVideoMetadata(cdp, sessionId, expectedFilename) {
+  let lastState = null;
+  try {
+    return await waitFor(async () => {
+      const st = await getPlayerState(cdp, sessionId);
+      lastState = st;
+      if (
+        st.src.includes(expectedFilename) &&
+        st.readyState >= 1 &&
+        st.videoWidth === 1280 &&
+        st.videoHeight === 720 &&
+        Number.isFinite(st.duration) &&
+        st.duration >= 29
+      ) {
+        return st;
+      }
+      return null;
+    }, { timeoutMs: 15000, label: `video metadata 1280x720 >=29s for ${expectedFilename}` });
+  } catch (err) {
+    const diag = await cdp.eval(
+      sessionId,
+      `(async () => {
+        const banner = document.getElementById('errorBanner')?.textContent || '';
+        let adm = null;
+        try {
+          const r = await fetch('/api/playback-admission?path=' + encodeURIComponent(${JSON.stringify(expectedFilename)}));
+          adm = { status: r.status, body: await r.text() };
+        } catch (e) { adm = { error: e.message }; }
+        return { banner, adm, queue: window.__vrePilot?.getFrozenQueue?.() || null };
+      })()`
+    ).catch((e) => ({ evalError: e.message }));
+    throw new Error(`${err.message}; lastState=${JSON.stringify(lastState)}; diag=${JSON.stringify(diag)}`);
+  }
+}
+
 async function run() {
   const pilotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vre-browser-e2e-pilot-'));
+  const legacyPilotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vre-browser-e2e-legacy-'));
   const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vre-browser-e2e-chrome-'));
   const paths = resolvePilotPaths(pilotDir);
   const screenshotPath = process.env.VRECONDER_E2E_SCREENSHOT_PATH || null;
+  const frameDir = process.env.VRECONDER_FRAME_DIR || null;
 
   let proc = null;
   let cdp = null;
   let activeHttpsPort = null;
+  let legacyActiveDir = null;
 
   try {
     console.log('1. Starting isolated pilot...');
@@ -273,6 +406,7 @@ async function run() {
     activeHttpsPort = pilot1.httpsPort;
     assert.equal(pilot1.pilotEnabled, true, 'Pilot must be enabled');
     assert.ok(fs.existsSync(path.join(paths.certsDir, 'server.crt')), 'server.crt must exist');
+    captureFrameScreenshots(paths.mediaDir, frameDir);
 
     const spkiB64 = computeCertSpkiBase64(path.join(paths.certsDir, 'server.crt'));
     const debugPort = await getFreePort('127.0.0.1');
@@ -292,52 +426,42 @@ async function run() {
       console.log(`   Saved screenshot: ${screenshotPath}`);
     }
 
-    console.log('4. Pairing phone in isolated browserContextId via /pair?code=... -> /...');
-    const phone1 = await pairPhoneInContext(cdp, pilot1.httpsPort, controller1.code);
+    console.log('4. Pairing phone in isolated browserContextId via /pair?code=... (reload + #btnPair click)...');
+    const phone1 = await pairPhoneInContext(cdp, pilot1.httpsPort, controller1.code, {
+      checkReloadAndZeroSessions: true
+    });
     const names1 = phone1.queue.map((item) => item.name || item.relPath);
-    assert.ok(names1.some((n) => n.includes('synth_alpha.mp4')), `Expected synth_alpha.mp4 in ${JSON.stringify(names1)}`);
-    assert.ok(names1.some((n) => n.includes('synth_beta.mp4')), `Expected synth_beta.mp4 in ${JSON.stringify(names1)}`);
+    assert.ok(names1.some((n) => n.includes('synth_a_warm_v2.mp4')), `Expected synth_a_warm_v2.mp4 in ${JSON.stringify(names1)}`);
+    assert.ok(names1.some((n) => n.includes('synth_b_cool_v2.mp4')), `Expected synth_b_cool_v2.mp4 in ${JSON.stringify(names1)}`);
 
-    console.log('5. Playing synth_alpha.mp4 for >5.5s on phone...');
-    await waitFor(async () => {
-      const src = await cdp.eval(phone1.sessionId, "document.getElementById('sourceVideo')?.src || ''");
-      return src.includes('synth_alpha.mp4') ? src : null;
-    }, { timeoutMs: 10000, label: 'sourceVideo src synth_alpha.mp4' });
+    console.log('5. Verifying synth_a_warm_v2.mp4 metadata + play/pause timing + >7.5s trial threshold...');
+    const metaA = await verifyVideoMetadata(cdp, phone1.sessionId, 'synth_a_warm_v2.mp4');
+    assert.equal(metaA.videoWidth, 1280);
+    assert.equal(metaA.videoHeight, 720);
+    assert.ok(metaA.duration >= 29, `Expected duration >= 29s, got ${metaA.duration}`);
 
-    const playStartedAt = Date.now();
     await cdp.eval(phone1.sessionId, "document.getElementById('sourceVideo').play()");
-    await sleep(5600);
+    await sleep(2500);
 
+    await cdp.eval(phone1.sessionId, "document.getElementById('sourceVideo').pause()");
+    const pausedStart = await getPlayerState(cdp, phone1.sessionId);
+    assert.equal(pausedStart.paused, true, 'sourceVideo should be paused');
+    await sleep(2500);
+    const pausedEnd = await getPlayerState(cdp, phone1.sessionId);
+    assert.equal(pausedEnd.paused, true, 'sourceVideo should remain paused');
+    const pauseDeltaMs = pausedEnd.activeWatchMs - pausedStart.activeWatchMs;
+    assert.ok(pauseDeltaMs <= 300, `activeWatchMs must not inflate during pause (delta=${pauseDeltaMs}ms)`);
+
+    await cdp.eval(phone1.sessionId, "document.getElementById('sourceVideo').play()");
     const playState = await waitFor(async () => {
-      const state = await cdp.eval(
-        phone1.sessionId,
-        `(() => {
-          const v = document.getElementById('sourceVideo');
-          const snap = window.__vrePilot?.getCollectorSnapshot() || null;
-          return {
-            paused: v.paused,
-            readyState: v.readyState,
-            currentTime: v.currentTime,
-            duration: v.duration,
-            activeWatchMs: snap ? snap.activeWatchMs : 0
-          };
-        })()`
-      );
-      return state.activeWatchMs >= 5000 ? state : null;
-    }, { timeoutMs: 8000, intervalMs: 200, label: 'collector activeWatchMs >= 5000ms' });
+      const state = await getPlayerState(cdp, phone1.sessionId);
+      return state.activeWatchMs >= 7500 && state.currentTime >= 7.5 && !state.paused ? state : null;
+    }, { timeoutMs: 12000, intervalMs: 200, label: 'activeWatchMs >= 7500ms & currentTime >= 7.5s' });
 
-    const elapsedMs = Date.now() - playStartedAt;
     assert.equal(playState.paused, false, 'sourceVideo should remain playing');
     assert.ok(playState.readyState >= 2, `Expected readyState >= 2, got ${playState.readyState}`);
-    if (Number.isFinite(playState.duration) && playState.duration >= 5.5) {
-      assert.ok(playState.currentTime > 5.0, `Expected currentTime > 5.0, got ${playState.currentTime}`);
-    } else {
-      assert.ok(elapsedMs >= 5500, `Expected >= 5500ms active playback, got ${elapsedMs}ms`);
-    }
-    assert.ok(
-      playState.activeWatchMs >= 5000,
-      `Expected collector activeWatchMs >= 5000ms, got ${playState.activeWatchMs}`
-    );
+    assert.ok(playState.currentTime >= 7.5, `Expected currentTime >= 7.5, got ${playState.currentTime}`);
+    assert.ok(playState.activeWatchMs >= 7500, `Expected activeWatchMs >= 7500ms, got ${playState.activeWatchMs}`);
 
     console.log('6. Refreshing PC Controller queue & verifying PLAYED: 1...');
     await cdp.eval(controller1.sessionId, "document.getElementById('btnRefreshPilotQueue').click()");
@@ -350,7 +474,7 @@ async function run() {
     }, { timeoutMs: 10000, label: 'Controller #txtWatchHistorySummary PLAYED: 1' });
     assert.ok(watchSummary.includes('PLAYED: 1'), `Unexpected watch summary: ${watchSummary}`);
 
-    console.log('7. Verifying queue order places synth_beta.mp4 (UNKNOWN) before synth_alpha.mp4 (PLAYED)...');
+    console.log('7. Verifying queue order places synth_b_cool_v2.mp4 (UNKNOWN) before synth_a_warm_v2.mp4 (PLAYED)...');
     const reorderedQueue = await cdp.eval(
       controller1.sessionId,
       "fetch('/api/queue?mode=UNWATCHED_FIRST&seed=1').then(r => r.json())"
@@ -364,9 +488,9 @@ async function run() {
       Array.isArray(reorderedItems) && reorderedItems.length >= 2,
       `Expected >= 2 queue items, got: ${JSON.stringify(reorderedQueue)}`
     );
-    assert.ok((reorderedItems[0].relPath || reorderedItems[0].filePath || '').includes('synth_beta.mp4'));
+    assert.ok((reorderedItems[0].relPath || reorderedItems[0].filePath || '').includes('synth_b_cool_v2.mp4'));
     assert.equal(reorderedItems[0].historyStatus, 'UNKNOWN');
-    assert.ok((reorderedItems[1].relPath || reorderedItems[1].filePath || '').includes('synth_alpha.mp4'));
+    assert.ok((reorderedItems[1].relPath || reorderedItems[1].filePath || '').includes('synth_a_warm_v2.mp4'));
     assert.equal(reorderedItems[1].historyStatus, 'PLAYED');
 
     console.log('8. Stopping & restarting isolated pilot (persistence check)...');
@@ -391,10 +515,14 @@ async function run() {
     assert.ok(persistedSummary.includes('PLAYED: 1'));
 
     const phone2 = await pairPhoneInContext(cdp, pilot2.httpsPort, controller2.code);
-    assert.ok(phone2.queue[0].relPath.includes('synth_beta.mp4'), 'synth_beta.mp4 should be first after restart');
+    assert.ok(phone2.queue[0].relPath.includes('synth_b_cool_v2.mp4'), 'synth_b_cool_v2.mp4 should be first after restart');
     assert.equal(phone2.queue[0].historyStatus, 'UNKNOWN');
-    assert.ok(phone2.queue[1].relPath.includes('synth_alpha.mp4'), 'synth_alpha.mp4 should be second after restart');
+    assert.ok(phone2.queue[1].relPath.includes('synth_a_warm_v2.mp4'), 'synth_a_warm_v2.mp4 should be second after restart');
     assert.equal(phone2.queue[1].historyStatus, 'PLAYED');
+    const metaB = await verifyVideoMetadata(cdp, phone2.sessionId, 'synth_b_cool_v2.mp4');
+    assert.equal(metaB.videoWidth, 1280);
+    assert.equal(metaB.videoHeight, 720);
+    assert.ok(metaB.duration >= 29, `Expected synth_b_cool_v2.mp4 duration >= 29s, got ${metaB.duration}`);
 
     await cdp.send('Target.closeTarget', { targetId: controller2.targetId }).catch(() => {});
     await cdp.send('Target.disposeBrowserContext', { browserContextId: phone2.browserContextId }).catch(() => {});
@@ -406,13 +534,30 @@ async function run() {
     assert.equal(portCheck.available, true, `Expected HTTPS port ${activeHttpsPort} to be available`);
     activeHttpsPort = null;
 
-    console.log('\n[PASS] All 10 real-browser HTTPS CDP E2E steps passed!');
+    console.log('11. Verifying legacy fallback (pilotEnabled: false) & port release...');
+    legacyActiveDir = legacyPilotDir;
+    const legacyPilot = await startIsolatedPilot({ pilotDir: legacyPilotDir, httpPort: 0, httpsPort: 0, legacy: true });
+    assert.equal(legacyPilot.pilotEnabled, false, 'Legacy mode must report pilotEnabled === false');
+    const legacyStatus = await httpsGetJson(legacyPilot.httpsPort, '/api/pilot/status');
+    assert.equal(legacyStatus.status, 200);
+    assert.deepEqual(legacyStatus.json, { pilotEnabled: false });
+    const legacyStop = await stopIsolatedPilot({ pilotDir: legacyPilotDir });
+    assert.equal(legacyStop.portReleased, true, 'Legacy stopIsolatedPilot must report portReleased === true');
+    const legacyPortCheck = await checkPortAvailable('127.0.0.1', legacyPilot.httpsPort);
+    assert.equal(legacyPortCheck.available, true, `Expected legacy HTTPS port ${legacyPilot.httpsPort} to be available`);
+    legacyActiveDir = null;
+
+    console.log('\n[PASS] All 11 real-browser HTTPS CDP E2E steps passed!');
   } finally {
     await stopBrowserProcess(proc, cdp);
     if (activeHttpsPort !== null) {
       await stopIsolatedPilot({ pilotDir }).catch(() => {});
     }
+    if (legacyActiveDir !== null) {
+      await stopIsolatedPilot({ pilotDir: legacyActiveDir }).catch(() => {});
+    }
     fs.rmSync(pilotDir, { recursive: true, force: true });
+    fs.rmSync(legacyPilotDir, { recursive: true, force: true });
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
 }

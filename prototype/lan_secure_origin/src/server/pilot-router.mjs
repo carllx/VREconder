@@ -40,7 +40,7 @@ function renderPairingHtml() {
     <p>Enter the pairing code shown on your PC Calibration Controller.</p>
     <form id="pairForm">
       <input id="inpCode" type="text" placeholder="PAIRING CODE" autocomplete="one-time-code" autocapitalize="characters" minlength="4" maxlength="32" required>
-      <button id="btnPair" type="submit">Pair &amp; Open Player</button>
+      <button id="btnPair" type="submit">Confirm Pairing / 确认配对</button>
     </form>
     <div id="txtStatus" class="status"></div>
   </div>
@@ -49,10 +49,18 @@ function renderPairingHtml() {
     const inp = document.getElementById('inpCode');
     const btn = document.getElementById('btnPair');
     const st = document.getElementById('txtStatus');
+    const ERR_MSG = {
+      PAIRING_CODE_USED: 'This pairing code has already been used. Generate a new code on the PC.',
+      PAIRING_CODE_EXPIRED: 'This pairing code has expired. Generate a new code on the PC.',
+      PAIRING_CODE_INVALID: 'Invalid pairing code. Check the code and try again.',
+      PAIRING_RATE_LIMITED: 'Too many pairing attempts. Please wait before retrying.'
+    };
+    let inFlight = false;
 
     async function submitCode(rawCode) {
       const code = (rawCode || '').trim().toUpperCase();
-      if (!code) return;
+      if (!code || inFlight) return;
+      inFlight = true;
       btn.disabled = true;
       st.className = 'status';
       st.textContent = 'Pairing...';
@@ -70,11 +78,12 @@ function renderPairingHtml() {
           return;
         }
         st.className = 'status err';
-        st.textContent = data.error || ('Pairing failed (' + res.status + ')');
+        st.textContent = ERR_MSG[data.error] || data.error || ('Pairing failed (' + res.status + ')');
       } catch (err) {
         st.className = 'status err';
         st.textContent = err.message || 'Network error';
       }
+      inFlight = false;
       btn.disabled = false;
     }
 
@@ -86,7 +95,6 @@ function renderPairingHtml() {
     const urlCode = new URLSearchParams(window.location.search).get('code');
     if (urlCode && urlCode.trim()) {
       inp.value = urlCode.trim().toUpperCase();
-      submitCode(inp.value);
     }
   </script>
 </body>

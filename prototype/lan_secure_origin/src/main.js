@@ -17,6 +17,7 @@ import { CalibrationUI } from './controls/calibration-ui.js';
 import { ControllerInputProbe, setRemoteLogFunction } from './controls/controller-input-probe.js';
 import { PilotQueueClient, mountPilotDebugBar } from './media/pilot-queue-client.js';
 import { WatchEventCollector } from './media/watch-event-collector.js';
+import { createPilotDiagnostics } from './telemetry/pilot-diagnostics.js';
 
 // Global error handlers & Remote Diagnostics
 export function remoteLog(level, message, data = null) {
@@ -211,6 +212,7 @@ mediaController.selectVideo = async (relPath) => {
 
 const pilotQueueClient = new PilotQueueClient();
 let watchCollector = null;
+let pilotDiagnostics = null;
 
 function applyQueueToPlayer(items) {
   state.videoList = items;
@@ -256,6 +258,15 @@ async function bootstrapApp() {
   }
   const pilotStatus = await pilotQueueClient.fetchPilotStatus();
   if (pilotStatus && pilotStatus.pilotEnabled === true) {
+    pilotDiagnostics = createPilotDiagnostics({
+      enabled: true,
+      windowObj: window,
+      documentObj: document,
+      videoElement: video,
+      canvasElement: glCanvas,
+      getStage: () => state.calibrationStage
+    });
+    pilotDiagnostics.install();
     watchCollector = new WatchEventCollector({ enabled: true });
     if (typeof mediaController.attachWatchCollector === 'function') {
       mediaController.attachWatchCollector(watchCollector);

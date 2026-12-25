@@ -77,7 +77,7 @@ function httpsGetJson(port, reqPath) {
 function runCliSync(args) {
   const out = execFileSync(process.execPath, [LAUNCHER_PATH, ...args], {
     encoding: 'utf8',
-    timeout: 30000
+    timeout: 90000
   });
   const match = out.match(/(\r?\n|^)\{[\s\S]*\}\s*$/);
   if (!match) {
@@ -86,7 +86,7 @@ function runCliSync(args) {
   return JSON.parse(match[0].trim());
 }
 
-async function waitForFile(filePath, timeoutMs = 15000) {
+async function waitForFile(filePath, timeoutMs = 90000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (fs.existsSync(filePath)) {
@@ -104,9 +104,35 @@ async function waitForFile(filePath, timeoutMs = 15000) {
 
 console.log('Running pilot-launcher.mjs tests...\n');
 
-await test('runPilotPreflight prepares isolated certs, synthetic MP4s, storageDir, and sanitized diagnostics', async () => {
+const fixtureCacheDir = makeTempPilotDir('fixture-cache');
+function seedCachedFixtures(pilotDir) {
+  const targetMediaDir = path.join(pilotDir, 'media');
+  fs.mkdirSync(targetMediaDir, { recursive: true });
+  for (const name of ['synth_a_warm_v2.mp4', 'synth_b_cool_v2.mp4']) {
+    const src = path.join(fixtureCacheDir, name);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, path.join(targetMediaDir, name));
+    }
+  }
+}
+
+function probeVideoStream(filePath) {
+  const out = execFileSync(
+    'ffprobe',
+    ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height,codec_name,duration', '-of', 'json', filePath],
+    { encoding: 'utf8', timeout: 15000 }
+  );
+  return JSON.parse(out).streams?.[0] || null;
+}
+
+await test('runPilotPreflight prepares isolated certs, 1280x720 30s synthetic MP4s, cleans stale v1 files, and writes diagnostics', async () => {
   const pilotDir = makeTempPilotDir('preflight');
   try {
+    const mediaDir = path.join(pilotDir, 'media');
+    fs.mkdirSync(mediaDir, { recursive: true });
+    fs.writeFileSync(path.join(mediaDir, 'synth_alpha.mp4'), 'stale-v1');
+    fs.writeFileSync(path.join(mediaDir, 'synth_beta.mp4'), 'stale-v1');
+
     const preflight = await runPilotPreflight({
       pilotDir,
       httpPort: 0,
@@ -126,10 +152,24 @@ await test('runPilotPreflight prepares isolated certs, synthetic MP4s, storageDi
     assert.ok(fs.existsSync(path.join(pilotDir, 'certs', 'server.crt')));
     assert.ok(fs.existsSync(path.join(pilotDir, 'certs', 'server.key')));
 
-    const alpha = path.join(pilotDir, 'media', 'synth_alpha.mp4');
-    const beta = path.join(pilotDir, 'media', 'synth_beta.mp4');
-    assert.ok(fs.existsSync(alpha) && fs.statSync(alpha).size > 0, 'synth_alpha.mp4 should exist and be non-empty');
-    assert.ok(fs.existsSync(beta) && fs.statSync(beta).size > 0, 'synth_beta.mp4 should exist and be non-empty');
+    assert.equal(fs.existsSync(path.join(mediaDir, 'synth_alpha.mp4')), false, 'stale synth_alpha.mp4 should be removed');
+    assert.equal(fs.existsSync(path.join(mediaDir, 'synth_beta.mp4')), false, 'stale synth_beta.mp4 should be removed');
+
+    const warm = path.join(mediaDir, 'synth_a_warm_v2.mp4');
+    const cool = path.join(mediaDir, 'synth_b_cool_v2.mp4');
+    assert.ok(fs.existsSync(warm) && fs.statSync(warm).size > 0, 'synth_a_warm_v2.mp4 should exist and be non-empty');
+    assert.ok(fs.existsSync(cool) && fs.statSync(cool).size > 0, 'synth_b_cool_v2.mp4 should exist and be non-empty');
+
+    for (const filePath of [warm, cool]) {
+      const stream = probeVideoStream(filePath);
+      assert.equal(stream?.codec_name, 'h264');
+      assert.equal(stream?.width, 1280);
+      assert.equal(stream?.height, 720);
+      assert.ok(Math.abs(Number(stream?.duration) - 30) < 0.5, `Expected 30s duration, got ${stream?.duration}`);
+    }
+
+    fs.copyFileSync(warm, path.join(fixtureCacheDir, 'synth_a_warm_v2.mp4'));
+    fs.copyFileSync(cool, path.join(fixtureCacheDir, 'synth_b_cool_v2.mp4'));
 
     assert.ok(fs.existsSync(preflight.diagnosticsFile));
     const diag = JSON.parse(fs.readFileSync(preflight.diagnosticsFile, 'utf8'));
@@ -137,6 +177,10 @@ await test('runPilotPreflight prepares isolated certs, synthetic MP4s, storageDi
     assert.equal(diag.mode, 'pilot');
     assert.equal(diag.pilotEnabled, true);
     assert.equal(diag.checks.syntheticMedia.fixtures.length, 2);
+    assert.deepEqual(
+      diag.checks.syntheticMedia.fixtures.map((f) => f.name),
+      ['synth_a_warm_v2.mp4', 'synth_b_cool_v2.mp4']
+    );
   } finally {
     fs.rmSync(pilotDir, { recursive: true, force: true });
   }
@@ -144,6 +188,7 @@ await test('runPilotPreflight prepares isolated certs, synthetic MP4s, storageDi
 
 await test('port-conflict detection catches occupied 127.0.0.1 port', async () => {
   const pilotDir = makeTempPilotDir('conflict');
+  seedCachedFixtures(pilotDir);
   const blocker = net.createServer();
   try {
     await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
@@ -172,6 +217,7 @@ await test('port-conflict detection catches occupied 127.0.0.1 port', async () =
 
 await test('startIsolatedPilot starts on 127.0.0.1:0, serves /api/pilot/status, and stops cleanly', async () => {
   const pilotDir = makeTempPilotDir('programmatic');
+  seedCachedFixtures(pilotDir);
   let started = null;
   try {
     started = await startIsolatedPilot({
@@ -212,6 +258,7 @@ await test('startIsolatedPilot starts on 127.0.0.1:0, serves /api/pilot/status, 
 
 await test('CLI --start, --status, and --stop manage external PID lifecycle and release ports', async () => {
   const pilotDir = makeTempPilotDir('cli-lifecycle');
+  seedCachedFixtures(pilotDir);
   const child = spawn(
     process.execPath,
     [LAUNCHER_PATH, '--start', '--pilot-dir', pilotDir, '--http-port', '0', '--https-port', '0', '--json'],
@@ -247,6 +294,7 @@ await test('CLI --start, --status, and --stop manage external PID lifecycle and 
 
 await test('--legacy fallback mode sets pilot.enabled = false', async () => {
   const pilotDir = makeTempPilotDir('legacy');
+  seedCachedFixtures(pilotDir);
   let started = null;
   try {
     const cliDiag = runCliSync(['--prepare-only', '--legacy', '--pilot-dir', pilotDir, '--http-port', '0', '--https-port', '0']);
@@ -277,6 +325,7 @@ await test('--legacy fallback mode sets pilot.enabled = false', async () => {
 
 await test('--lan-preview reports sanitized LAN config while keeping host === 127.0.0.1', async () => {
   const pilotDir = makeTempPilotDir('lan-preview');
+  seedCachedFixtures(pilotDir);
   try {
     const preview = buildLanPreviewConfig({ httpPort: 8080, httpsPort: 8443 });
     assert.equal(preview.actualBoundHost, '127.0.0.1');
@@ -300,6 +349,7 @@ await test('--lan-preview reports sanitized LAN config while keeping host === 12
 
 await test('cold start populates smart queue with 2 synthetic scenes and stable assetIds across restarts', async () => {
   const pilotDir = makeTempPilotDir('cold-start-queue');
+  seedCachedFixtures(pilotDir);
   let started = null;
 
   async function pairAndFetchQueue(httpsPort, ca) {
@@ -391,6 +441,7 @@ await test('cold start populates smart queue with 2 synthetic scenes and stable 
 });
 
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
+fs.rmSync(fixtureCacheDir, { recursive: true, force: true });
 if (failed > 0) {
   process.exit(1);
 }

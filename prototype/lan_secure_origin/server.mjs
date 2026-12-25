@@ -18,6 +18,7 @@ import { handleProfileRoutes } from './src/server/profile-router.mjs';
 import { recordIncident } from './src/telemetry/incident-store.mjs';
 import { handleMediaHealthRoutes } from './src/health/media-health-router.mjs';
 import { createPilotRouter } from './src/server/pilot-router.mjs';
+import { createPilotDiagnosticsHandler } from './src/server/pilot-diagnostics-router.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -119,6 +120,7 @@ export async function createVreconderServer(options = {}) {
     baseDir: dataDir,
     ...(options.pilot || {})
   });
+  const handlePilotDiagnosticsRoute = createPilotDiagnosticsHandler({ quiet });
 
   const sseClients = new Set();
   function broadcastCalibrationEvent(payload) {
@@ -156,6 +158,10 @@ export async function createVreconderServer(options = {}) {
     }
 
     if (await pilot.handlePilotRoutes(req, res, pathname, urlObj, isHttps, dataDir)) {
+      return;
+    }
+
+    if (pilot.pilotEnabled && await handlePilotDiagnosticsRoute(req, res, pathname, isHttps, pilot)) {
       return;
     }
 
