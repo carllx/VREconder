@@ -47,9 +47,20 @@ const NON_INFLATING_EVENTS = new Set([
 // Configurable test defaults only — not frozen product constants.
 export const DEFAULT_TEST_EFFECTIVE_THRESHOLD_MS = 30_000;
 export const DEFAULT_TEST_MAX_TICK_MS = 15_000;
+export const DEFAULT_MAX_SEEN_EVENT_IDS = 50_000;
+export const DEFAULT_MAX_EVENTS_PER_STREAM = 2_000;
+export const DEFAULT_MAX_STREAMS = 5_000;
 
 function isNonEmptyString(val) {
   return typeof val === 'string' && val.trim() !== '';
+}
+
+function normalizePositiveInt(val, fallback) {
+  return Number.isInteger(val) && val > 0 ? val : fallback;
+}
+
+function normalizeNonNegNumber(val, fallback) {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : fallback;
 }
 
 function normalizeGeneration(val) {
@@ -80,14 +91,37 @@ function makeStreamKey(sessionId, generation, assetId) {
   return `${sessionId}\u0000${generation}\u0000${assetId}`;
 }
 
+function createInitialDerivedState() {
+  return {
+    activeWatchMs: 0,
+    playCounted: false,
+    hasConfirmZero: false,
+    lastPlayedAt: null,
+    isPaused: false,
+    isSeeking: false,
+    isStalled: false
+  };
+}
+
 function createInitialAssetState(assetId) {
   return {
     assetId,
     historyStatus: HISTORY_STATUS.UNKNOWN,
     effectivePlayCount: 0,
     totalWatchMs: 0,
+    confirmZeroCount: 0,
     lastPlayedAt: null
   };
+}
+
+function deriveHistoryStatus(assetState) {
+  if (assetState.effectivePlayCount > 0) {
+    return HISTORY_STATUS.PLAYED;
+  }
+  if (assetState.totalWatchMs > 0 || assetState.confirmZeroCount > 0) {
+    return HISTORY_STATUS.CONFIRMED_ZERO;
+  }
+  return HISTORY_STATUS.UNKNOWN;
 }
 
 function formatAssetSnapshot(state) {
@@ -108,27 +142,34 @@ function formatAssetSnapshot(state) {
  * @param {number} [options.effectiveThresholdMs] Configurable test default (30000ms)
  * @param {Function} [options.thresholdResolver] Optional (durationSeconds, ctx) => ms
  * @param {number} [options.maxTickMs] Configurable max activeDeltaMs per tick (15000ms)
+ * @param {number} [options.maxSeenEventIds] Bounded idempotency cache size
+ * @param {number} [options.maxEventsPerStream] Bounded per-stream event buffer size
+ * @param {number} [options.maxStreams] Bounded active stream map size
  */
 export function createWatchHistoryLedger(options = {}) {
-  const effectiveThresholdMs = (
-    typeof options.effectiveThresholdMs === 'number' &&
-    Number.isFinite(options.effectiveThresholdMs) &&
-    options.effectiveThresholdMs >= 0
-  )
-    ? options.effectiveThresholdMs
-    : DEFAULT_TEST_EFFECTIVE_THRESHOLD_MS;
-
+  const effectiveThresholdMs = normalizeNonNegNumber(
+    options.effectiveThresholdMs,
+    DEFAULT_TEST_EFFECTIVE_THRESHOLD_MS
+  );
   const thresholdResolver = typeof options.thresholdResolver === 'function'
     ? options.thresholdResolver
     : null;
-
-  const maxTickMs = (
-    typeof options.maxTickMs === 'number' &&
-    Number.isFinite(options.maxTickMs) &&
-    options.maxTickMs >= 0
-  )
-    ? options.maxTickMs
-    : DEFAULT_TEST_MAX_TICK_MS;
+  const maxTickMs = normalizeNonNegNumber(
+    options.maxTickMs,
+    DEFAULT_TEST_MAX_TICK_MS
+  );
+  const maxSeenEventIds = normalizePositiveInt(
+    options.maxSeenEventIds,
+    DEFAULT_MAX_SEEN_EVENT_IDS
+  );
+  const maxEventsPerStream = normalizePositiveInt(
+    options.maxEventsPerStream,
+    DEFAULT_MAX_EVENTS_PER_STREAM
+  );
+  const maxStreams = normalizePositiveInt(
+    options.maxStreams,
+    DEFAULT_MAX_STREAMS
+  );
 
   const assets = new Map();
   const streams = new Map();
@@ -136,6 +177,15 @@ export function createWatchHistoryLedger(options = {}) {
 
   let deduplicatedEvents = 0;
   let rejectedEvents = 0;
+
+  function recordSeenEventId(eventId) {
+    if (seenEventIds.has(eventId)) return;
+    while (seenEventIds.size >= maxSeenEventIds) {
+      const oldest = seenEventIds.values().next().value;
+      seenEventIds.delete(oldest);
+    }
+    seenEventIds.add(eventId);
+  }
 
   function getOrCreateAsset(assetId) {
     let state = assets.get(assetId);
@@ -149,21 +199,28 @@ export function createWatchHistoryLedger(options = {}) {
   function getOrCreateStream(sessionId, generation, assetId) {
     const key = makeStreamKey(sessionId, generation, assetId);
     let stream = streams.get(key);
-    if (!stream) {
-      stream = {
-        sessionId,
-        generation,
-        assetId,
-        activeWatchMs: 0,
-        playCounted: false,
-        appliedSeqs: new Set(),
-        isPaused: false,
-        isSeeking: false,
-        isStalled: false,
-        lastBlockedSeq: -1
-      };
+    if (stream) {
+      // Refresh LRU position.
+      streams.delete(key);
       streams.set(key, stream);
+      return stream;
     }
+    while (streams.size >= maxStreams) {
+      const oldestKey = streams.keys().next().value;
+      streams.delete(oldestKey);
+    }
+    stream = {
+      sessionId,
+      generation,
+      assetId,
+      base: createInitialDerivedState(),
+      eventsBySeq: new Map(),
+      unsequencedEvents: [],
+      compactedUpToSeq: null,
+      compactedCount: 0,
+      ...createInitialDerivedState()
+    };
+    streams.set(key, stream);
     return stream;
   }
 
@@ -183,6 +240,120 @@ export function createWatchHistoryLedger(options = {}) {
       return resolved;
     }
     return effectiveThresholdMs;
+  }
+
+  function applyEventToState(state, event, stream) {
+    const { type } = event;
+    if (type === WATCH_EVENT_TYPE.OPEN || type === WATCH_EVENT_TYPE.SELECT) {
+      return 0;
+    }
+    if (type === WATCH_EVENT_TYPE.CONFIRM_ZERO) {
+      state.hasConfirmZero = true;
+      return 0;
+    }
+
+    if (type === WATCH_EVENT_TYPE.PAUSE) {
+      state.isPaused = true;
+    } else if (type === WATCH_EVENT_TYPE.SEEK_START) {
+      state.isSeeking = true;
+    } else if (type === WATCH_EVENT_TYPE.SEEK_END) {
+      state.isSeeking = false;
+    } else if (type === WATCH_EVENT_TYPE.STALL_START) {
+      state.isStalled = true;
+    } else if (type === WATCH_EVENT_TYPE.STALL_END) {
+      state.isStalled = false;
+    } else if (type === WATCH_EVENT_TYPE.PLAY) {
+      state.isPaused = false;
+    }
+
+    if (NON_INFLATING_EVENTS.has(type)) {
+      return 0;
+    }
+
+    // Active playback / watch events: PLAY, WATCH_TICK, ENDED, CLOSE.
+    let appliedDeltaMs = 0;
+    if (!state.isPaused && !state.isSeeking && !state.isStalled) {
+      const rawDelta = event.activeDeltaMs;
+      if (typeof rawDelta === 'number' && Number.isFinite(rawDelta) && rawDelta > 0) {
+        appliedDeltaMs = Math.min(rawDelta, maxTickMs);
+      }
+    }
+
+    if (appliedDeltaMs > 0) {
+      state.activeWatchMs += appliedDeltaMs;
+      const ts = normalizeTimestamp(event.timestamp);
+      if (ts !== null) {
+        state.lastPlayedAt = state.lastPlayedAt === null
+          ? ts
+          : Math.max(state.lastPlayedAt, ts);
+      }
+    }
+
+    const thresholdMs = resolveThresholdMs(
+      event,
+      stream.sessionId,
+      stream.generation,
+      stream.assetId
+    );
+    if (!state.playCounted && state.activeWatchMs >= thresholdMs) {
+      state.playCounted = true;
+    }
+
+    return appliedDeltaMs;
+  }
+
+  function compactStreamIfNeeded(stream) {
+    while (stream.eventsBySeq.size + stream.unsequencedEvents.length >= maxEventsPerStream) {
+      if (stream.eventsBySeq.size > 0) {
+        let minSeq = Infinity;
+        for (const k of stream.eventsBySeq.keys()) {
+          if (k < minSeq) minSeq = k;
+        }
+        const oldest = stream.eventsBySeq.get(minSeq);
+        applyEventToState(stream.base, oldest, stream);
+        stream.eventsBySeq.delete(minSeq);
+        stream.compactedUpToSeq = stream.compactedUpToSeq === null
+          ? minSeq
+          : Math.max(stream.compactedUpToSeq, minSeq);
+        stream.compactedCount += 1;
+      } else if (stream.unsequencedEvents.length > 0) {
+        const oldest = stream.unsequencedEvents.shift();
+        applyEventToState(stream.base, oldest, stream);
+        stream.compactedCount += 1;
+      } else {
+        break;
+      }
+    }
+  }
+
+  function recomputeStream(stream, targetEventId) {
+    const state = { ...stream.base };
+    let targetAppliedDeltaMs = 0;
+
+    const sortedSeqs = Array.from(stream.eventsBySeq.keys()).sort((a, b) => a - b);
+    for (const seq of sortedSeqs) {
+      const ev = stream.eventsBySeq.get(seq);
+      const delta = applyEventToState(state, ev, stream);
+      if (ev.eventId === targetEventId) {
+        targetAppliedDeltaMs = delta;
+      }
+    }
+    for (const ev of stream.unsequencedEvents) {
+      const delta = applyEventToState(state, ev, stream);
+      if (ev.eventId === targetEventId) {
+        targetAppliedDeltaMs = delta;
+      }
+    }
+
+    stream.activeWatchMs = state.activeWatchMs;
+    stream.playCounted = state.playCounted;
+    stream.hasConfirmZero = state.hasConfirmZero;
+    stream.lastPlayedAt = state.lastPlayedAt;
+    stream.isPaused = state.isPaused;
+    stream.isSeeking = state.isSeeking;
+    stream.isStalled = state.isStalled;
+
+    return targetAppliedDeltaMs;
   }
 
   function buildResult({
@@ -264,8 +435,8 @@ export function createWatchHistoryLedger(options = {}) {
     }
 
     const stream = getOrCreateStream(sessionId, generation, assetId);
-    if (hasSeq && stream.appliedSeqs.has(event.seq)) {
-      seenEventIds.add(eventId);
+    if (hasSeq && (stream.eventsBySeq.has(event.seq) || (stream.compactedUpToSeq !== null && event.seq <= stream.compactedUpToSeq))) {
+      recordSeenEventId(eventId);
       deduplicatedEvents++;
       const assetState = assets.get(assetId) || createInitialAssetState(assetId);
       return buildResult({
@@ -277,106 +448,40 @@ export function createWatchHistoryLedger(options = {}) {
       });
     }
 
-    // Commit idempotency keys once validation passes.
-    seenEventIds.add(eventId);
+    recordSeenEventId(eventId);
+    compactStreamIfNeeded(stream);
+
+    const storedEvent = {
+      eventId,
+      type,
+      seq: hasSeq ? event.seq : null,
+      activeDeltaMs: event.activeDeltaMs,
+      timestamp: event.timestamp,
+      durationSeconds: event.durationSeconds
+    };
+
+    const prevWatchMs = stream.activeWatchMs;
+    const prevPlayCounted = stream.playCounted;
+    const prevConfirmZero = stream.hasConfirmZero;
+
     if (hasSeq) {
-      stream.appliedSeqs.add(event.seq);
+      stream.eventsBySeq.set(event.seq, storedEvent);
+    } else {
+      stream.unsequencedEvents.push(storedEvent);
     }
 
+    const appliedDeltaMs = recomputeStream(stream, eventId);
     const assetState = getOrCreateAsset(assetId);
-    const seqVal = hasSeq ? event.seq : null;
 
-    // OPEN / SELECT never increment play count, never add watch time,
-    // never set lastPlayedAt, and never convert UNKNOWN -> CONFIRMED_ZERO / PLAYED.
-    if (type === WATCH_EVENT_TYPE.OPEN || type === WATCH_EVENT_TYPE.SELECT) {
-      return buildResult({
-        accepted: true,
-        deduplicated: false,
-        reason: 'OK',
-        assetState,
-        appliedDeltaMs: 0,
-        stream
-      });
+    assetState.totalWatchMs += (stream.activeWatchMs - prevWatchMs);
+    assetState.effectivePlayCount += (stream.playCounted ? 1 : 0) - (prevPlayCounted ? 1 : 0);
+    assetState.confirmZeroCount += (stream.hasConfirmZero ? 1 : 0) - (prevConfirmZero ? 1 : 0);
+    if (stream.lastPlayedAt !== null) {
+      assetState.lastPlayedAt = assetState.lastPlayedAt === null
+        ? stream.lastPlayedAt
+        : Math.max(assetState.lastPlayedAt, stream.lastPlayedAt);
     }
-
-    if (type === WATCH_EVENT_TYPE.CONFIRM_ZERO) {
-      if (assetState.historyStatus === HISTORY_STATUS.UNKNOWN) {
-        assetState.historyStatus = HISTORY_STATUS.CONFIRMED_ZERO;
-      }
-      return buildResult({
-        accepted: true,
-        deduplicated: false,
-        reason: 'OK',
-        assetState,
-        appliedDeltaMs: 0,
-        stream
-      });
-    }
-
-    // Track pause / seek / stall states without ever inflating watch time.
-    if (type === WATCH_EVENT_TYPE.PAUSE) {
-      stream.isPaused = true;
-      if (seqVal !== null) stream.lastBlockedSeq = Math.max(stream.lastBlockedSeq, seqVal);
-    } else if (type === WATCH_EVENT_TYPE.SEEK_START) {
-      stream.isSeeking = true;
-      if (seqVal !== null) stream.lastBlockedSeq = Math.max(stream.lastBlockedSeq, seqVal);
-    } else if (type === WATCH_EVENT_TYPE.SEEK_END) {
-      stream.isSeeking = false;
-    } else if (type === WATCH_EVENT_TYPE.STALL_START) {
-      stream.isStalled = true;
-      if (seqVal !== null) stream.lastBlockedSeq = Math.max(stream.lastBlockedSeq, seqVal);
-    } else if (type === WATCH_EVENT_TYPE.STALL_END) {
-      stream.isStalled = false;
-    } else if (type === WATCH_EVENT_TYPE.PLAY) {
-      stream.isPaused = false;
-    }
-
-    if (NON_INFLATING_EVENTS.has(type)) {
-      return buildResult({
-        accepted: true,
-        deduplicated: false,
-        reason: 'OK',
-        assetState,
-        appliedDeltaMs: 0,
-        stream
-      });
-    }
-
-    // Active playback / watch events: PLAY, WATCH_TICK, ENDED, CLOSE.
-    const isBlockedNow = stream.isPaused || stream.isSeeking || stream.isStalled;
-    const isLatePreBlockTick = seqVal !== null && seqVal < stream.lastBlockedSeq;
-
-    let appliedDeltaMs = 0;
-    if (!isBlockedNow || isLatePreBlockTick) {
-      const rawDelta = event.activeDeltaMs;
-      if (typeof rawDelta === 'number' && Number.isFinite(rawDelta) && rawDelta > 0) {
-        appliedDeltaMs = Math.min(rawDelta, maxTickMs);
-      }
-    }
-
-    if (appliedDeltaMs > 0) {
-      stream.activeWatchMs += appliedDeltaMs;
-      assetState.totalWatchMs += appliedDeltaMs;
-    }
-
-    if (type === WATCH_EVENT_TYPE.PLAY || appliedDeltaMs > 0) {
-      if (assetState.historyStatus === HISTORY_STATUS.UNKNOWN) {
-        assetState.historyStatus = HISTORY_STATUS.CONFIRMED_ZERO;
-      }
-      const ts = normalizeTimestamp(event.timestamp);
-      if (ts !== null) {
-        assetState.lastPlayedAt = assetState.lastPlayedAt === null
-          ? ts
-          : Math.max(assetState.lastPlayedAt, ts);
-      }
-    }
-
-    const thresholdMs = resolveThresholdMs(event, sessionId, generation, assetId);
-    if (!stream.playCounted && stream.activeWatchMs >= thresholdMs) {
-      stream.playCounted = true;
-      assetState.effectivePlayCount += 1;
-      assetState.historyStatus = HISTORY_STATUS.PLAYED;
-    }
+    assetState.historyStatus = deriveHistoryStatus(assetState);
 
     return buildResult({
       accepted: true,
@@ -425,7 +530,7 @@ export function createWatchHistoryLedger(options = {}) {
       assetId: stream.assetId,
       activeWatchMs: stream.activeWatchMs,
       playCounted: stream.playCounted,
-      appliedSeqCount: stream.appliedSeqs.size,
+      appliedSeqCount: stream.compactedCount + stream.eventsBySeq.size,
       isPaused: stream.isPaused,
       isSeeking: stream.isSeeking,
       isStalled: stream.isStalled

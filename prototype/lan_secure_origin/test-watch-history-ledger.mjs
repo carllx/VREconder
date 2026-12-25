@@ -395,6 +395,127 @@ runTest('10. Deterministic replay across event permutations', () => {
   assert.equal(DEFAULT_TEST_MAX_TICK_MS, 15000);
 });
 
+runTest('11. Browser [1,2,3,4] vs [1,3,2,4] permutation equivalence (PLAY/PAUSE/PLAY/WATCH_TICK)', () => {
+  const events = {
+    1: { eventId: 'b1', sessionId: 's1', generation: 1, seq: 1, assetId: 'a1', type: WATCH_EVENT_TYPE.PLAY, activeDeltaMs: 0, timestamp: 1001 },
+    2: { eventId: 'b2', sessionId: 's1', generation: 1, seq: 2, assetId: 'a1', type: WATCH_EVENT_TYPE.PAUSE, activeDeltaMs: 0, timestamp: 1002 },
+    3: { eventId: 'b3', sessionId: 's1', generation: 1, seq: 3, assetId: 'a1', type: WATCH_EVENT_TYPE.PLAY, activeDeltaMs: 0, timestamp: 1003 },
+    4: { eventId: 'b4', sessionId: 's1', generation: 1, seq: 4, assetId: 'a1', type: WATCH_EVENT_TYPE.WATCH_TICK, activeDeltaMs: 1000, timestamp: 2003 }
+  };
+  const l1 = createWatchHistoryLedger({ effectiveThresholdMs: 1000 });
+  const l2 = createWatchHistoryLedger({ effectiveThresholdMs: 1000 });
+  for (const k of [1, 2, 3, 4]) l1.recordEvent(events[k]);
+  for (const k of [1, 3, 2, 4]) l2.recordEvent(events[k]);
+
+  const expected = {
+    assetId: 'a1',
+    historyStatus: HISTORY_STATUS.PLAYED,
+    effectivePlayCount: 1,
+    totalWatchMs: 1000,
+    totalWatchSeconds: 1,
+    lastPlayedAt: 2003
+  };
+  assert.deepEqual(l1.getAssetHistory('a1'), expected);
+  assert.deepEqual(l2.getAssetHistory('a1'), expected);
+});
+
+runTest('12. PLAY 0ms does not set lastPlayedAt or turn UNKNOWN into CONFIRMED_ZERO', () => {
+  const ledger = createWatchHistoryLedger({ effectiveThresholdMs: 1000 });
+  const r1 = ledger.recordEvent({
+    eventId: 'p0-1', sessionId: 's1', generation: 1, seq: 1, assetId: 'a-zero',
+    type: WATCH_EVENT_TYPE.PLAY, activeDeltaMs: 0, timestamp: 5000
+  });
+  assert.equal(r1.accepted, true);
+  assert.equal(r1.appliedDeltaMs, 0);
+
+  let hist = ledger.getAssetHistory('a-zero');
+  assert.equal(hist.historyStatus, HISTORY_STATUS.UNKNOWN);
+  assert.equal(hist.lastPlayedAt, null);
+  assert.equal(hist.totalWatchMs, 0);
+
+  // Explicit CONFIRM_ZERO transitions UNKNOWN -> CONFIRMED_ZERO without setting lastPlayedAt
+  ledger.recordEvent({
+    eventId: 'p0-2', sessionId: 's1', generation: 1, seq: 2, assetId: 'a-zero',
+    type: WATCH_EVENT_TYPE.CONFIRM_ZERO, timestamp: 6000
+  });
+  hist = ledger.getAssetHistory('a-zero');
+  assert.equal(hist.historyStatus, HISTORY_STATUS.CONFIRMED_ZERO);
+  assert.equal(hist.lastPlayedAt, null);
+});
+
+runTest('13. PAUSE/SEEK/STALL out-of-order permutations & missing seq gaps', () => {
+  const events = [
+    { eventId: 'o1', sessionId: 's1', generation: 1, seq: 1, assetId: 'a1', type: WATCH_EVENT_TYPE.PLAY, activeDeltaMs: 0, timestamp: 100 },
+    { eventId: 'o2', sessionId: 's1', generation: 1, seq: 3, assetId: 'a1', type: WATCH_EVENT_TYPE.SEEK_START, timestamp: 200 },
+    { eventId: 'o3', sessionId: 's1', generation: 1, seq: 5, assetId: 'a1', type: WATCH_EVENT_TYPE.WATCH_TICK, activeDeltaMs: 5000, timestamp: 300 }, // blocked by seek
+    { eventId: 'o4', sessionId: 's1', generation: 1, seq: 7, assetId: 'a1', type: WATCH_EVENT_TYPE.SEEK_END, timestamp: 400 },
+    { eventId: 'o5', sessionId: 's1', generation: 1, seq: 10, assetId: 'a1', type: WATCH_EVENT_TYPE.WATCH_TICK, activeDeltaMs: 800, timestamp: 500 },
+    { eventId: 'o6', sessionId: 's1', generation: 1, seq: 12, assetId: 'a1', type: WATCH_EVENT_TYPE.STALL_START, timestamp: 600 },
+    { eventId: 'o7', sessionId: 's1', generation: 1, seq: 14, assetId: 'a1', type: WATCH_EVENT_TYPE.WATCH_TICK, activeDeltaMs: 4000, timestamp: 700 }, // blocked by stall
+    { eventId: 'o8', sessionId: 's1', generation: 1, seq: 15, assetId: 'a1', type: WATCH_EVENT_TYPE.STALL_END, timestamp: 800 },
+    { eventId: 'o9', sessionId: 's1', generation: 1, seq: 20, assetId: 'a1', type: WATCH_EVENT_TYPE.WATCH_TICK, activeDeltaMs: 700, timestamp: 900 }
+  ];
+
+  const orders = [
+    events,
+    [...events].reverse(),
+    [events[4], events[1], events[8], events[0], events[6], events[3], events[2], events[7], events[5]]
+  ];
+
+  for (const order of orders) {
+    const ledger = createWatchHistoryLedger({ effectiveThresholdMs: 1200 });
+    ledger.recordEvents(order);
+    const hist = ledger.getAssetHistory('a1');
+    assert.equal(hist.totalWatchMs, 1500);
+    assert.equal(hist.effectivePlayCount, 1);
+    assert.equal(hist.historyStatus, HISTORY_STATUS.PLAYED);
+    assert.equal(hist.lastPlayedAt, 900);
+  }
+});
+
+runTest('14. Bounded resource limits (maxSeenEventIds, maxEventsPerStream, maxStreams)', () => {
+  const ledger = createWatchHistoryLedger({
+    effectiveThresholdMs: 1000,
+    maxSeenEventIds: 3,
+    maxEventsPerStream: 3,
+    maxStreams: 2
+  });
+
+  // 4 events in stream 1: seq 1 compacted into base, 3 retained in stream, 3 in seenEventIds
+  for (let i = 1; i <= 4; i++) {
+    ledger.recordEvent({
+      eventId: `lim-${i}`, sessionId: 's1', generation: 1, seq: i, assetId: 'a1',
+      type: WATCH_EVENT_TYPE.WATCH_TICK, activeDeltaMs: 400, timestamp: 1000 + i
+    });
+  }
+  assert.equal(ledger.getStats().processedEvents, 3);
+  assert.equal(ledger.hasProcessedEvent('lim-1'), false);
+  assert.equal(ledger.hasProcessedEvent('lim-4'), true);
+  assert.equal(ledger.getAssetHistory('a1').totalWatchMs, 1600);
+  assert.equal(ledger.getAssetHistory('a1').effectivePlayCount, 1);
+
+  // Replay of compacted seq 1 with new eventId is deduplicated, not double-counted
+  const dupCompacted = ledger.recordEvent({
+    eventId: 'lim-1-replay', sessionId: 's1', generation: 1, seq: 1, assetId: 'a1',
+    type: WATCH_EVENT_TYPE.WATCH_TICK, activeDeltaMs: 400, timestamp: 1001
+  });
+  assert.equal(dupCompacted.deduplicated, true);
+  assert.equal(dupCompacted.reason, 'DUPLICATE_SEQ');
+
+  // Exceed maxStreams (2) -> oldest stream evicted while asset history is preserved
+  ledger.recordEvent({
+    eventId: 'st-2', sessionId: 's2', generation: 1, seq: 1, assetId: 'a2',
+    type: WATCH_EVENT_TYPE.WATCH_TICK, activeDeltaMs: 1000, timestamp: 2000
+  });
+  ledger.recordEvent({
+    eventId: 'st-3', sessionId: 's3', generation: 1, seq: 1, assetId: 'a3',
+    type: WATCH_EVENT_TYPE.WATCH_TICK, activeDeltaMs: 1000, timestamp: 3000
+  });
+  assert.equal(ledger.getStats().activeStreams, 2);
+  assert.equal(ledger.getStreamState('s1', 1, 'a1'), null);
+  assert.equal(ledger.getAssetHistory('a1').totalWatchMs, 1600);
+});
+
 console.log('\n------------------------------------------------------------');
 console.log(`WATCH HISTORY LEDGER TEST SUITE: ${passed} passed, ${failed} failed`);
 if (failed > 0) {
