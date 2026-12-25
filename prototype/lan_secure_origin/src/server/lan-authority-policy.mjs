@@ -41,13 +41,14 @@ const UNPAIRED_OR_EXPIRED_HTTPS_CAPABILITIES = new Set([
 ]);
 
 const SENSITIVE_KEY_PATTERNS = [
-  /^stash(?:url|endpoint|apikey|token|credentials?|config|headers?)?$/i,
-  /^(?:api_?key|auth_?token|access_?token|refresh_?token|session_?secret)$/i,
-  /^(?:secret|password|passwd|credentials?|private_?key|ca_?key)$/i,
-  /^(?:cookie|set-?cookie|authorization)$/i
+  /stash/i,
+  /^(?:api_?key|.*_?token|.*_?secret|password|passwd|credentials?|private_?key|ca_?key)$/i,
+  /^(?:cookie|set-?cookie|authorization|database_?path|db_?path|certs?_?dir|certs?_?path)$/i
 ];
 
-const URL_WITH_CREDS_RE = /\bhttps?:\/\/[^/\s:@]+:[^/\s@]+@[^\s]+/i;
+const URL_WITH_CREDS_RE = /(?:https?|wss?):\/\/[^/\s:@]+:[^/\s@]+@[^\s]+/i;
+const SERVICE_URL_RE = /(?:https?|wss?):\/\/(?:[^/\s@]+@)?(\[[^\]]+\]|[^:/\s?#]+)/gi;
+const HOST_PATH_RE = /(?:^|[\s"'=])(?:[a-zA-Z]:[\\/]|\\\\[^\\\s]+\\[^\\\s]+|\/(?:Users|home|var|etc|opt|srv|root|tmp|mnt|Volumes|System|Library|Applications|proc|dev)(?:\/|$))/;
 
 /**
  * Checks whether a raw socket remoteAddress is strictly local loopback.
@@ -481,14 +482,41 @@ function isSensitiveKey(key) {
   return SENSITIVE_KEY_PATTERNS.some((re) => re.test(key));
 }
 
+function isInternalHost(rawHost) {
+  const host = rawHost.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host === 'localhost' || host === '::1' || host === '0.0.0.0' || host.endsWith('.local')) {
+    return true;
+  }
+  return (
+    /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(host) ||
+    /^10\.(?:\d{1,3}\.){2}\d{1,3}$/.test(host) ||
+    /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)
+  );
+}
+
+function classifySensitiveString(value) {
+  if (URL_WITH_CREDS_RE.test(value)) return 'embedded_credentials_url';
+  SERVICE_URL_RE.lastIndex = 0;
+  let match;
+  while ((match = SERVICE_URL_RE.exec(value)) !== null) {
+    if (isInternalHost(match[1])) return 'internal_service_url';
+  }
+  if (HOST_PATH_RE.test(value)) return 'host_filesystem_path';
+  return null;
+}
+
 /**
- * Recursively strips Stash credentials, URLs, and server secrets from payloads
- * exposed to non-loopback clients. Returns a sanitized deep clone.
+ * Recursively strips sensitive keys, internal/private service URLs, and host
+ * filesystem paths from payloads exposed to non-loopback clients.
  */
 export function sanitizeForClientExposure(payload) {
   if (payload === null || payload === undefined) return payload;
   if (typeof payload === 'string') {
-    return URL_WITH_CREDS_RE.test(payload) ? '[REDACTED_URL]' : payload;
+    const kind = classifySensitiveString(payload);
+    if (kind === 'host_filesystem_path') return '[REDACTED_PATH]';
+    if (kind) return '[REDACTED_URL]';
+    return payload;
   }
   if (typeof payload !== 'object') return payload;
   if (Array.isArray(payload)) {
@@ -497,20 +525,15 @@ export function sanitizeForClientExposure(payload) {
 
   const sanitized = {};
   for (const [key, value] of Object.entries(payload)) {
-    if (isSensitiveKey(key)) {
-      continue;
-    }
-    if (key.toLowerCase().includes('stash')) {
-      continue;
-    }
+    if (isSensitiveKey(key)) continue;
     sanitized[key] = sanitizeForClientExposure(value);
   }
   return sanitized;
 }
 
 /**
- * Checks whether a response payload violates client credential-isolation policy.
- * Non-loopback responses must never contain Stash credentials, Stash URLs, or secrets.
+ * Checks whether a response payload violates client credential/internal-origin
+ * isolation policy for non-loopback actors.
  */
 export function checkResponseExposurePolicy(payload, actorRole) {
   if (actorRole === ACTOR_ROLE.PC_LOOPBACK_ADMIN) {
@@ -521,9 +544,8 @@ export function checkResponseExposurePolicy(payload, actorRole) {
   function scan(node, pathPrefix) {
     if (node === null || node === undefined) return;
     if (typeof node === 'string') {
-      if (URL_WITH_CREDS_RE.test(node)) {
-        violations.push(`${pathPrefix}:embedded_credentials_url`);
-      }
+      const kind = classifySensitiveString(node);
+      if (kind) violations.push(`${pathPrefix || '<root>'}:${kind}`);
       return;
     }
     if (typeof node !== 'object') return;
@@ -533,9 +555,7 @@ export function checkResponseExposurePolicy(payload, actorRole) {
     }
     for (const [key, value] of Object.entries(node)) {
       const nextPath = pathPrefix ? `${pathPrefix}.${key}` : key;
-      if (isSensitiveKey(key) || key.toLowerCase().includes('stash')) {
-        violations.push(nextPath);
-      }
+      if (isSensitiveKey(key)) violations.push(nextPath);
       scan(value, nextPath);
     }
   }
