@@ -327,5 +327,8 @@ export function buildQueueFromStashSnapshot(mappedResult, queueOptions = {}) {
   if (!mappedResult || !Array.isArray(mappedResult.items)) {
     throw new TypeError('mappedResult must be a valid mapped Stash snapshot with an items array');
   }
+  if (mappedResult.ok !== true || mappedResult.isCompleteSnapshot !== true) {
+    throw new Error('INCOMPLETE_STASH_SNAPSHOT: Cannot build playback queue from partial or failed GraphQL snapshot');
+  }
   return buildPlaybackQueue(mappedResult.items, queueOptions);
 }

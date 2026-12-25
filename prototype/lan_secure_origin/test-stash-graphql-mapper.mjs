@@ -411,6 +411,7 @@ function runGroupB_SyntheticAnomaliesAndRegressions() {
     assert.equal(mapped.isCompleteSnapshot, false);
     assert.equal(mapped.graphqlErrors.length, 1);
     assert.equal(mapped.items.length, 1);
+    assert.throws(() => buildQueueFromStashSnapshot(mapped), /INCOMPLETE_STASH_SNAPSHOT/);
   }
 
   // Reg 5: Unknown root, overlapping roots (longest boundary match wins), and path boundary rejection
