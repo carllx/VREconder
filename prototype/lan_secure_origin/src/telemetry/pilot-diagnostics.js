@@ -36,6 +36,7 @@ export class PilotDiagnostics {
     this._video = options.videoElement || null;
     this._canvas = options.canvasElement || null;
     this._getStage = typeof options.getStage === 'function' ? options.getStage : () => null;
+    this._getContext = typeof options.getContext === 'function' ? options.getContext : null;
     this._fetchFn = typeof options.fetchFn === 'function'
       ? options.fetchFn
       : (this._window && typeof this._window.fetch === 'function' ? this._window.fetch.bind(this._window) : null);
@@ -50,8 +51,31 @@ export class PilotDiagnostics {
     try { const s = this._getStage(); return s !== undefined && s !== null ? String(s) : null; } catch (_e) { return null; }
   }
 
+  _currentContext() {
+    let ctx = {};
+    if (this._getContext) {
+      try {
+        const raw = this._getContext();
+        if (raw && typeof raw === 'object') ctx = raw;
+      } catch (_e) {}
+    }
+    const activeStage = ctx.activeStage !== undefined
+      ? (ctx.activeStage !== null ? String(ctx.activeStage) : null)
+      : this._currentStage();
+    const hasVideoSrc = typeof ctx.hasVideoSrc === 'boolean'
+      ? ctx.hasVideoSrc
+      : (this._video ? Boolean(this._video.currentSrc || (typeof this._video.getAttribute === 'function' && this._video.getAttribute('src'))) : null);
+    return {
+      activeStage,
+      inVR: typeof ctx.inVR === 'boolean' ? ctx.inVR : null,
+      hasVideoSrc,
+      wakeLockActive: typeof ctx.wakeLockActive === 'boolean' ? ctx.wakeLockActive : null
+    };
+  }
+
   record(kind, details = {}, { immediate = false } = {}) {
     if (!this.enabled) return null;
+    const ctx = this._currentContext();
     const entry = {
       ts: new Date().toISOString(),
       kind: sanitizeDiagString(kind || 'unknown', 48),
@@ -60,16 +84,15 @@ export class PilotDiagnostics {
       lineno: Number.isFinite(details.lineno) ? details.lineno : null,
       colno: Number.isFinite(details.colno) ? details.colno : null,
       errorName: details.errorName ? sanitizeDiagString(details.errorName, 64) : null,
-      stage: details.stage !== undefined ? (details.stage !== null ? String(details.stage) : null) : this._currentStage(),
+      stage: details.stage !== undefined ? (details.stage !== null ? String(details.stage) : null) : ctx.activeStage,
       visibility: this._document && this._document.visibilityState ? String(this._document.visibilityState) : null
     };
-    if (details.extra && typeof details.extra === 'object') {
-      const cleanExtra = {};
-      for (const [k, v] of Object.entries(details.extra)) {
-        cleanExtra[k] = (v === null || v === undefined || typeof v === 'number' || typeof v === 'boolean') ? v : sanitizeDiagString(v, 120);
-      }
-      entry.extra = cleanExtra;
+    const mergedExtra = { ...ctx, ...(details.extra && typeof details.extra === 'object' ? details.extra : {}) };
+    const cleanExtra = {};
+    for (const [k, v] of Object.entries(mergedExtra)) {
+      cleanExtra[k] = (v === null || v === undefined || typeof v === 'number' || typeof v === 'boolean') ? v : sanitizeDiagString(v, 120);
     }
+    entry.extra = cleanExtra;
     if (this._buffer.length >= this.maxBufferSize) this._buffer.shift();
     this._buffer.push(entry);
     if (immediate) void this.flush();
@@ -115,12 +138,18 @@ export class PilotDiagnostics {
         }
         return;
       }
+      const msg = (e && e.message) || 'Script error.';
+      const filename = (e && e.filename) || '';
+      const lineno = (e && Number.isFinite(e.lineno)) ? e.lineno : 0;
+      const colno = (e && Number.isFinite(e.colno)) ? e.colno : 0;
+      const isMasked = (msg === 'Script error.' && !filename && !lineno && !colno);
       this.record('window.error', {
-        message: (e && e.message) || 'Script error.',
-        filename: (e && e.filename) || '',
-        lineno: (e && Number.isFinite(e.lineno)) ? e.lineno : 0,
-        colno: (e && Number.isFinite(e.colno)) ? e.colno : 0,
-        errorName: (e && e.error && e.error.name) ? e.error.name : null
+        message: msg,
+        filename,
+        lineno,
+        colno,
+        errorName: (e && e.error && e.error.name) ? e.error.name : null,
+        extra: isMasked ? { maskedScriptError: true } : undefined
       }, { immediate: true });
     }, true);
 

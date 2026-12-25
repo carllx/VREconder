@@ -39,23 +39,47 @@ stallDetector.onSnapshot((snap) => {
   remoteLog('WARN', `STALL_${phase}`, snap);
 });
 
-function showError(msg) {
+function getDiagnosticContext() {
+  const v = typeof document !== 'undefined' ? document.getElementById('sourceVideo') : null;
+  return {
+    activeStage: state.calibrationStage,
+    inVR: Boolean(state.inVR),
+    hasVideoSrc: Boolean(v && (v.currentSrc || (typeof v.getAttribute === 'function' && v.getAttribute('src')))),
+    wakeLockActive: Boolean(wakeLockSentinel && !wakeLockSentinel.released)
+  };
+}
+
+function showError(msg, data = null) {
   const banner = document.getElementById('errorBanner');
   if (banner) {
     banner.style.display = 'block';
     banner.textContent = 'Error: ' + msg;
   }
-  remoteLog('ERROR', msg);
+  remoteLog('ERROR', msg, data || getDiagnosticContext());
   console.error(msg);
 }
+
+export function clearErrorBanner(reason = '') {
+  const banner = typeof document !== 'undefined' ? document.getElementById('errorBanner') : null;
+  if (!banner) return false;
+  const wasVisible = banner.style.display === 'block' || Boolean(banner.textContent);
+  banner.style.display = 'none';
+  banner.textContent = '';
+  if (wasVisible && reason) remoteLog('INFO', 'ERROR_BANNER_CLEARED', { reason, ...getDiagnosticContext() });
+  return wasVisible;
+}
+
 window.onerror = (msg, url, line, col, err) => {
-  showError(`${msg} (${url}:${line}:${col})`);
-  remoteLog('ERROR', `${msg} (${url}:${line}:${col})`, err ? err.stack : null);
+  const ctx = getDiagnosticContext();
+  if (msg === 'Script error.' && !url && !line && !col) {
+    remoteLog('WARN', 'MASKED_SCRIPT_ERROR', { ...ctx, hasErrorObj: Boolean(err) });
+    return;
+  }
+  showError(`${msg} (${url || ''}:${line || 0}:${col || 0})`, { ...ctx, stack: err ? err.stack : null });
 };
 window.onunhandledrejection = (e) => {
-  const reason = e.reason ? (e.reason.message || e.reason.stack || String(e.reason)) : 'Unhandled rejection';
-  showError(reason);
-  remoteLog('UNHANDLED_REJECTION', reason);
+  const reason = e && e.reason ? (e.reason.message || e.reason.stack || String(e.reason)) : 'Unhandled rejection';
+  showError(reason, { kind: 'UNHANDLED_REJECTION', ...getDiagnosticContext() });
 };
 
 // Screen Wake Lock API & Screen Sleep Prevention Lifecycle
@@ -164,6 +188,10 @@ const btnEnterVR = document.getElementById('btnEnterVR');
 const btnVrReset = document.getElementById('btnVrReset');
 const btnVrExit = document.getElementById('btnVrExit');
 
+if (video) {
+  video.addEventListener('playing', () => clearErrorBanner('video_playing'));
+}
+
 // Instantiate Subsystems
 const vrRenderer = new VRRenderer(glCanvas);
 const diagnosticOverlay = new DiagnosticOverlay(uiCanvas);
@@ -207,7 +235,9 @@ mediaController.selectVideo = async (relPath) => {
     found = { name: relPath.split('/').pop(), relPath: relPath, sizeBytes: 0 };
   }
   onVideoSelected(found);
-  return await originalSelectVideo(relPath);
+  const result = await originalSelectVideo(relPath);
+  if (result && result.allowed) clearErrorBanner('select_video_allowed');
+  return result;
 };
 
 const pilotQueueClient = new PilotQueueClient();
@@ -264,7 +294,8 @@ async function bootstrapApp() {
       documentObj: document,
       videoElement: video,
       canvasElement: glCanvas,
-      getStage: () => state.calibrationStage
+      getStage: () => state.calibrationStage,
+      getContext: getDiagnosticContext
     });
     pilotDiagnostics.install();
     watchCollector = new WatchEventCollector({ enabled: true });
@@ -294,7 +325,9 @@ async function bootstrapApp() {
     if (found) onVideoSelected(found);
   }
 }
-bootstrapApp();
+bootstrapApp().catch((err) => {
+  remoteLog('ERROR', 'BOOTSTRAP_ERROR', { error: err && err.message ? err.message : String(err), ...getDiagnosticContext() });
+});
 
 // Initialize Orientation Listeners
 initOrientationListeners();
@@ -318,22 +351,26 @@ async function localArmAndEnterVR() {
     if (span) span.textContent = '🚀 Requesting Sensor Permission...';
   }
 
+  const armAndStartVR = () => {
+    state.isArmed = true;
+    updateScreenOrientation();
+    requestWakeLock('arm_and_enter_vr');
+    initAudioContext();
+    video.muted = false;
+    video.play().catch(() => {
+      video.muted = true;
+      video.play().catch(e2 => console.log('Muted play error:', e2));
+    });
+    enterVRMode();
+  };
+
   // Genuinely request motion permission on local iPhone user gesture and await resolution
   if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
     try {
       const perm = await DeviceOrientationEvent.requestPermission();
       state.motionPermission = perm;
       if (perm === 'granted') {
-        state.isArmed = true;
-        updateScreenOrientation();
-        requestWakeLock('arm_and_enter_vr');
-        initAudioContext();
-        video.muted = false;
-        video.play().catch(() => {
-          video.muted = true;
-          video.play().catch(e2 => console.log('Muted play error:', e2));
-        });
-        enterVRMode();
+        armAndStartVR();
       } else {
         state.isArmed = false;
         showError('DeviceOrientation permission denied. Gyroscope tracking required for VR.');
@@ -350,17 +387,7 @@ async function localArmAndEnterVR() {
       showFeedbackToast('⚠️ Sensor Permission Error');
     }
   } else {
-    // Non-iOS Safari environment
-    state.isArmed = true;
-    updateScreenOrientation();
-    requestWakeLock('arm_and_enter_vr');
-    initAudioContext();
-    video.muted = false;
-    video.play().catch(() => {
-      video.muted = true;
-      video.play().catch(e2 => console.log('Muted play error:', e2));
-    });
-    enterVRMode();
+    armAndStartVR();
   }
 }
 
@@ -371,15 +398,8 @@ function enterVRMode() {
     return;
   }
 
-  // If entering VR from Stage A, promote to Stage B (Synthetic Grid stereo VR)
-  if (state.calibrationStage === 'A') {
-    state.calibrationStage = 'B';
-    if (vrRenderer) vrRenderer.sceneType = 1;
-  } else if (state.calibrationStage === 'B') {
-    if (vrRenderer) vrRenderer.sceneType = 1;
-  } else if (state.calibrationStage === 'C') {
-    if (vrRenderer) vrRenderer.sceneType = 0;
-  }
+  if (state.calibrationStage === 'A') state.calibrationStage = 'B';
+  if (vrRenderer) vrRenderer.sceneType = (state.calibrationStage === 'C') ? 0 : 1;
 
   state.inVR = true;
   calibrationUI.currentMode = 'vr';
@@ -406,19 +426,8 @@ if (btnEnterVR) {
   });
 }
 
-if (btnVrReset) {
-  btnVrReset.addEventListener('click', (e) => {
-    e.stopPropagation();
-    commandModel.recenter();
-  });
-}
-
-if (btnVrExit) {
-  btnVrExit.addEventListener('click', (e) => {
-    e.stopPropagation();
-    exitVRMode();
-  });
-}
+if (btnVrReset) btnVrReset.addEventListener('click', (e) => { e.stopPropagation(); commandModel.recenter(); });
+if (btnVrExit) btnVrExit.addEventListener('click', (e) => { e.stopPropagation(); exitVRMode(); });
 
 // ==========================================
 // Main Render Loop

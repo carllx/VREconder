@@ -524,6 +524,28 @@ async function run() {
     assert.equal(metaB.videoHeight, 720);
     assert.ok(metaB.duration >= 29, `Expected synth_b_cool_v2.mp4 duration >= 29s, got ${metaB.duration}`);
 
+    console.log('9b. Playing synth_b_cool_v2.mp4 < 7.5s (~3.0s -> pause) & verifying UNKNOWN stays ahead of PLAYED...');
+    await cdp.eval(phone2.sessionId, "document.getElementById('sourceVideo').play()");
+    const clipBPlay = await waitFor(async () => {
+      const st = await getPlayerState(cdp, phone2.sessionId);
+      return st.activeWatchMs >= 2500 && !st.paused ? st : null;
+    }, { timeoutMs: 10000, intervalMs: 150, label: 'Clip B activeWatchMs >= 2500ms' });
+    await cdp.eval(phone2.sessionId, "document.getElementById('sourceVideo').pause()");
+    const clipBPaused = await getPlayerState(cdp, phone2.sessionId);
+    assert.equal(clipBPaused.paused, true, 'Clip B should be paused');
+    assert.ok(clipBPlay.activeWatchMs < 7500 && clipBPaused.activeWatchMs < 7500, `Clip B must stay < 7500ms (got ${clipBPaused.activeWatchMs}ms)`);
+    await cdp.eval(controller2.sessionId, "document.getElementById('btnRefreshPilotQueue').click()");
+    await sleep(400);
+    const summaryAfterB = await cdp.eval(controller2.sessionId, "document.getElementById('txtWatchHistorySummary')?.textContent || ''");
+    assert.ok(summaryAfterB.includes('PLAYED: 1'), `Clip B < 7.5s must keep PLAYED: 1, got: ${summaryAfterB}`);
+    const queueAfterB = await cdp.eval(controller2.sessionId, "fetch('/api/queue?mode=UNWATCHED_FIRST&seed=1').then(r => r.json())");
+    const itemsAfterB = queueAfterB?.items || queueAfterB?.queue?.frozenItems || queueAfterB?.queue || [];
+    assert.ok((itemsAfterB[0]?.relPath || itemsAfterB[0]?.filePath || '').includes('synth_b_cool_v2.mp4'), 'Clip B must remain first');
+    assert.ok(['CONFIRMED_ZERO', 'UNKNOWN'].includes(itemsAfterB[0]?.historyStatus), `Clip B must stay unwatched, got ${itemsAfterB[0]?.historyStatus}`);
+    assert.equal(itemsAfterB[0]?.effectivePlayCount, 0);
+    assert.ok((itemsAfterB[1]?.relPath || itemsAfterB[1]?.filePath || '').includes('synth_a_warm_v2.mp4'), 'Clip A must remain second');
+    assert.equal(itemsAfterB[1]?.historyStatus, 'PLAYED');
+
     await cdp.send('Target.closeTarget', { targetId: controller2.targetId }).catch(() => {});
     await cdp.send('Target.disposeBrowserContext', { browserContextId: phone2.browserContextId }).catch(() => {});
 
@@ -556,9 +578,9 @@ async function run() {
     if (legacyActiveDir !== null) {
       await stopIsolatedPilot({ pilotDir: legacyActiveDir }).catch(() => {});
     }
-    fs.rmSync(pilotDir, { recursive: true, force: true });
-    fs.rmSync(legacyPilotDir, { recursive: true, force: true });
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    for (const dir of [pilotDir, legacyPilotDir, profileDir]) {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
+    }
   }
 }
 

@@ -74,6 +74,31 @@ function buildValidatedEvent(body, validated) {
   return event;
 }
 
+function buildQueueWithFavoriteModes(mapped, queueOptions = {}) {
+  const requestedMode = queueOptions?.mode;
+  if (requestedMode === 'FAVORITES_ONLY') {
+    const q = buildQueueFromStashSnapshot(mapped, { ...queueOptions, mode: 'FAVORITES' });
+    return Object.freeze({ ...q, mode: 'FAVORITES_ONLY' });
+  }
+  if (requestedMode === 'FAVORITES_FIRST') {
+    const { maxItems, ...restOpts } = queueOptions;
+    const q = buildQueueFromStashSnapshot(mapped, { ...restOpts, mode: 'UNWATCHED_FIRST' });
+    const favs = q.frozenItems.filter((item) => item.isFavorite === true);
+    const others = q.frozenItems.filter((item) => item.isFavorite !== true);
+    let ordered = [...favs, ...others];
+    if (typeof maxItems === 'number' && maxItems >= 0) {
+      ordered = ordered.slice(0, maxItems);
+    }
+    return Object.freeze({
+      ...q,
+      mode: 'FAVORITES_FIRST',
+      frozenItems: Object.freeze(ordered),
+      currentIndex: ordered.length > 0 ? 0 : -1
+    });
+  }
+  return buildQueueFromStashSnapshot(mapped, queueOptions);
+}
+
 /**
  * Creates the service adapter connecting LAN auth, watch history persistence,
  * Stash GraphQL mapping, and playback queue construction.
@@ -81,6 +106,7 @@ function buildValidatedEvent(body, validated) {
 export function createWatchHistoryServiceAdapter({
   authService,
   historyStore,
+  preferenceStore = null,
   stashSnapshotProvider,
   rootAvailability = {},
   instanceId
@@ -108,53 +134,22 @@ export function createWatchHistoryServiceAdapter({
 
   function handleWatchEventRequest(req, body, options = {}) {
     const transport = options?.transport ?? req?.transport;
-    const auth = authService.authorizeRequest(req, {
-      capability: CAPABILITY.PLAYBACK_EVENT_REPORT,
-      transport
-    });
-    if (!auth.allowed) {
-      return {
-        statusCode: auth.statusCode,
-        payload: { error: auth.reason }
-      };
-    }
+    const auth = authService.authorizeRequest(req, { capability: CAPABILITY.PLAYBACK_EVENT_REPORT, transport });
+    if (!auth.allowed) return { statusCode: auth.statusCode, payload: { error: auth.reason } };
 
     const validated = validateEventShape(body);
-    if (!validated.ok) {
-      return {
-        statusCode: 400,
-        payload: auth.sanitize({
-          ok: false,
-          error: validated.reason
-        })
-      };
-    }
+    if (!validated.ok) return { statusCode: 400, payload: auth.sanitize({ ok: false, error: validated.reason }) };
 
     const event = buildValidatedEvent(body, validated);
     let result;
     try {
       result = historyStore.recordEvent(event);
     } catch (err) {
-      return {
-        statusCode: 500,
-        payload: auth.sanitize({
-          ok: false,
-          error: err?.code || 'WATCH_HISTORY_PERSISTENCE_ERROR',
-          message: err?.message || 'Failed to persist watch event'
-        })
-      };
+      return { statusCode: 500, payload: auth.sanitize({ ok: false, error: err?.code || 'WATCH_HISTORY_PERSISTENCE_ERROR', message: err?.message || 'Failed to persist watch event' }) };
     }
 
     if (!result || (!result.accepted && !result.deduplicated)) {
-      return {
-        statusCode: 400,
-        payload: auth.sanitize({
-          ok: false,
-          accepted: false,
-          deduplicated: false,
-          error: result?.reason || 'WATCH_EVENT_REJECTED'
-        })
-      };
+      return { statusCode: 400, payload: auth.sanitize({ ok: false, accepted: false, deduplicated: false, error: result?.reason || 'WATCH_EVENT_REJECTED' }) };
     }
 
     return {
@@ -191,12 +186,17 @@ export function createWatchHistoryServiceAdapter({
     try {
       const gqlPayload = await resolveSnapshotPayload();
       const verifiedHistoryByAssetId = historyStore.toVerifiedHistoryMap();
+      const externalPreferencesByAssetId = preferenceStore
+        ? preferenceStore.toExternalPreferencesByAssetId()
+        : {};
       const mapped = mapStashGraphQLResponse(gqlPayload, {
         instanceId,
         rootAvailability,
-        verifiedHistoryByAssetId
+        verifiedHistoryByAssetId,
+        verifiedPrefsByAssetId: externalPreferencesByAssetId,
+        externalPreferencesByAssetId
       });
-      const queue = buildQueueFromStashSnapshot(mapped, queueOptions);
+      const queue = buildQueueWithFavoriteModes(mapped, queueOptions);
       return {
         statusCode: 200,
         payload: auth.sanitize({
@@ -217,9 +217,50 @@ export function createWatchHistoryServiceAdapter({
     }
   }
 
+  function handlePreferenceRequest(req, body, options = {}) {
+    const transport = options?.transport ?? req?.transport;
+    const auth = authService.authorizeRequest(req, { capability: CAPABILITY.PREFERENCE_WRITE, transport });
+    if (!auth.allowed) return { statusCode: auth.statusCode, payload: { error: auth.reason } };
+    if (!preferenceStore) return { statusCode: 503, payload: auth.sanitize({ ok: false, error: 'PREFERENCE_STORE_UNAVAILABLE' }) };
+
+    const assetId = typeof body?.assetId === 'string' ? body.assetId.trim() : '';
+    if (!assetId) return { statusCode: 400, payload: auth.sanitize({ ok: false, error: 'INVALID_ASSET_ID' }) };
+
+    const favVal = body?.isFavorite !== undefined ? body.isFavorite : body?.favorite;
+    const disVal = body?.isDisliked !== undefined ? body.isDisliked : body?.disliked;
+    if (favVal === undefined && disVal === undefined) {
+      return { statusCode: 400, payload: auth.sanitize({ ok: false, error: 'MISSING_PREFERENCE_FIELD' }) };
+    }
+    if ((favVal !== undefined && typeof favVal !== 'boolean') || (disVal !== undefined && typeof disVal !== 'boolean')) {
+      return { statusCode: 400, payload: auth.sanitize({ ok: false, error: 'INVALID_PREFERENCE_TYPE' }) };
+    }
+    if (favVal === true && disVal === true) {
+      return { statusCode: 400, payload: auth.sanitize({ ok: false, error: 'AMBIGUOUS_PREFERENCE_UPDATE' }) };
+    }
+    if (favVal !== undefined) preferenceStore.setFavorite(assetId, favVal);
+    if (disVal !== undefined) preferenceStore.setDisliked(assetId, disVal);
+    return { statusCode: 200, payload: auth.sanitize({ ok: true, preference: preferenceStore.getPreference(assetId) }) };
+  }
+
+  function handlePreferencesListRequest(req, options = {}) {
+    const transport = options?.transport ?? req?.transport;
+    const auth = authService.authorizeRequest(req, { capability: CAPABILITY.PLAYBACK_READ_STREAM, transport });
+    if (!auth.allowed) return { statusCode: auth.statusCode, payload: { error: auth.reason } };
+    return {
+      statusCode: 200,
+      payload: auth.sanitize({
+        ok: true,
+        preferences: preferenceStore ? preferenceStore.listPreferences() : [],
+        byAssetId: preferenceStore ? preferenceStore.toExternalPreferencesByAssetId() : {}
+      })
+    };
+  }
+
   return {
     handleWatchEventRequest,
-    handleQueueRequest
+    handleQueueRequest,
+    handlePreferenceRequest,
+    handlePreferencesListRequest
   };
 }
 
@@ -249,6 +290,7 @@ function parseQueueOptionsFromUrl(urlObj) {
 export function createIsolatedWatchHistoryHttpServer({
   authService,
   historyStore,
+  preferenceStore = null,
   stashSnapshotProvider,
   rootAvailability = {},
   instanceId,
@@ -257,6 +299,7 @@ export function createIsolatedWatchHistoryHttpServer({
   const adapter = createWatchHistoryServiceAdapter({
     authService,
     historyStore,
+    preferenceStore,
     stashSnapshotProvider,
     rootAvailability,
     instanceId
@@ -313,6 +356,17 @@ export function createIsolatedWatchHistoryHttpServer({
       if (pathname === '/api/queue' && req.method === 'GET') {
         const queueOptions = parseQueueOptionsFromUrl(urlObj);
         const { statusCode, payload } = await adapter.handleQueueRequest(reqView, queueOptions, { transport });
+        return sendJson(res, statusCode, payload);
+      }
+
+      if (pathname === '/api/preferences' && req.method === 'GET') {
+        const { statusCode, payload } = adapter.handlePreferencesListRequest(reqView, { transport });
+        return sendJson(res, statusCode, payload);
+      }
+
+      if (pathname === '/api/preferences' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const { statusCode, payload } = adapter.handlePreferenceRequest(reqView, body, { transport });
         return sendJson(res, statusCode, payload);
       }
 

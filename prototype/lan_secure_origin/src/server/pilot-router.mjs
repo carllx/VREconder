@@ -5,6 +5,7 @@ import { createLanAuthService } from './lan-auth-middleware.mjs';
 import { normalizeServerVideoProfile } from './profile-router.mjs';
 import { getLocalIPs } from './cert-helper.mjs';
 import { createPersistentWatchHistoryStore } from '../telemetry/watch-history-persistence.mjs';
+import { createPreferenceStore } from '../telemetry/preference-store.mjs';
 import { createWatchHistoryServiceAdapter } from '../telemetry/watch-history-service-adapter.mjs';
 
 function sendJson(res, statusCode, payload, extraHeaders = {}) {
@@ -23,15 +24,12 @@ function renderPairingHtml() {
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { background: #090d16; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 24px 16px; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
     .card { width: 100%; max-width: 400px; background: #131b2e; border: 1px solid #243048; border-radius: 12px; padding: 20px; }
-    h1 { font-size: 1.2rem; margin-bottom: 6px; }
-    p { font-size: 0.85rem; color: #94a3b8; margin-bottom: 16px; }
+    h1 { font-size: 1.2rem; margin-bottom: 6px; } p { font-size: 0.85rem; color: #94a3b8; margin-bottom: 16px; }
     input { width: 100%; padding: 12px; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; font-size: 1.1rem; font-family: ui-monospace, monospace; letter-spacing: 0.12em; text-align: center; text-transform: uppercase; margin-bottom: 12px; }
     input:focus { outline: none; border-color: #38bdf8; }
     button { width: 100%; padding: 12px; background: #0284c7; color: #fff; border: none; border-radius: 8px; font-size: 1rem; font-weight: 700; cursor: pointer; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .status { margin-top: 12px; font-size: 0.85rem; text-align: center; min-height: 1.2em; }
-    .ok { color: #34d399; }
-    .err { color: #f87171; }
+    .status { margin-top: 12px; font-size: 0.85rem; text-align: center; min-height: 1.2em; } .ok { color: #34d399; } .err { color: #f87171; }
   </style>
 </head>
 <body>
@@ -60,42 +58,18 @@ function renderPairingHtml() {
     async function submitCode(rawCode) {
       const code = (rawCode || '').trim().toUpperCase();
       if (!code || inFlight) return;
-      inFlight = true;
-      btn.disabled = true;
-      st.className = 'status';
-      st.textContent = 'Pairing...';
+      inFlight = true; btn.disabled = true; st.className = 'status'; st.textContent = 'Pairing...';
       try {
-        const res = await fetch('/api/pairing/exchange', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ code })
-        });
+        const res = await fetch('/api/pairing/exchange', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
         const data = await res.json().catch(() => ({}));
-        if (res.ok && data.paired) {
-          st.className = 'status ok';
-          st.textContent = '✅ Paired! Redirecting to player...';
-          window.location.replace('/');
-          return;
-        }
-        st.className = 'status err';
-        st.textContent = ERR_MSG[data.error] || data.error || ('Pairing failed (' + res.status + ')');
-      } catch (err) {
-        st.className = 'status err';
-        st.textContent = err.message || 'Network error';
-      }
-      inFlight = false;
-      btn.disabled = false;
+        if (res.ok && data.paired) { st.className = 'status ok'; st.textContent = '✅ Paired! Redirecting to player...'; window.location.replace('/'); return; }
+        st.className = 'status err'; st.textContent = ERR_MSG[data.error] || data.error || ('Pairing failed (' + res.status + ')');
+      } catch (err) { st.className = 'status err'; st.textContent = err.message || 'Network error'; }
+      inFlight = false; btn.disabled = false;
     }
-
-    form.addEventListener('submit', (e) => {
-      e.preventDefault();
-      submitCode(inp.value);
-    });
-
+    form.addEventListener('submit', (e) => { e.preventDefault(); submitCode(inp.value); });
     const urlCode = new URLSearchParams(window.location.search).get('code');
-    if (urlCode && urlCode.trim()) {
-      inp.value = urlCode.trim().toUpperCase();
-    }
+    if (urlCode && urlCode.trim()) inp.value = urlCode.trim().toUpperCase();
   </script>
 </body>
 </html>`;
@@ -138,33 +112,16 @@ function parseQueueOptions(urlObj, body = {}) {
 }
 
 function resolveRouteCapability(pathname, method) {
-  if (pathname === '/ca.crt' || pathname === '/download-ca') {
-    return CAPABILITY.ONBOARDING_CA;
-  }
-  if (pathname === '/api/media-root') {
-    return CAPABILITY.ROOT_AND_CATALOG_ADMIN;
-  }
-  if (pathname === '/api/videos' || pathname === '/video' || pathname === '/sample.mp4') {
-    return CAPABILITY.PLAYBACK_READ_STREAM;
-  }
+  if (pathname === '/ca.crt' || pathname === '/download-ca') return CAPABILITY.ONBOARDING_CA;
+  if (pathname === '/api/media-root') return CAPABILITY.ROOT_AND_CATALOG_ADMIN;
+  if (pathname === '/api/videos' || pathname === '/video' || pathname === '/sample.mp4') return CAPABILITY.PLAYBACK_READ_STREAM;
   if (pathname === '/api/profiles' || pathname === '/api/profiles/videos' || pathname === '/api/profiles/viewer') {
     return method === 'POST' ? CAPABILITY.PREFERENCE_WRITE : CAPABILITY.PLAYBACK_READ_STREAM;
   }
-  if (pathname === '/api/profiles/video') {
-    return CAPABILITY.PREFERENCE_WRITE;
-  }
-  if (pathname === '/api/calibration/events') {
-    return CAPABILITY.PLAYBACK_READ_STREAM;
-  }
-  if (pathname === '/api/calibration/control') {
-    return CAPABILITY.PREFERENCE_WRITE;
-  }
-  if (pathname === '/api/telemetry') {
-    return method === 'POST' ? CAPABILITY.PLAYBACK_EVENT_REPORT : CAPABILITY.PLAYBACK_READ_STREAM;
-  }
-  if (pathname === '/api/log') {
-    return CAPABILITY.PLAYBACK_EVENT_REPORT;
-  }
+  if (pathname === '/api/profiles/video' || pathname === '/api/calibration/control') return CAPABILITY.PREFERENCE_WRITE;
+  if (pathname === '/api/calibration/events') return CAPABILITY.PLAYBACK_READ_STREAM;
+  if (pathname === '/api/telemetry') return method === 'POST' ? CAPABILITY.PLAYBACK_EVENT_REPORT : CAPABILITY.PLAYBACK_READ_STREAM;
+  if (pathname === '/api/log') return CAPABILITY.PLAYBACK_EVENT_REPORT;
   return null;
 }
 
@@ -183,6 +140,7 @@ export function createPilotRouter(options = {}) {
 
   let authService = null;
   let historyStore = null;
+  let preferenceStore = null;
   let adapter = null;
   const trackedSessions = new Map();
   let boundPorts = {
@@ -202,19 +160,19 @@ export function createPilotRouter(options = {}) {
         ...(options.authOptions || {})
       });
     }
+    const storageDir = options.storageDir || path.join(options.baseDir || process.cwd(), 'pilot_watch_history');
     if (!historyStore) {
-      const storageDir = options.storageDir || path.join(options.baseDir || process.cwd(), 'pilot_watch_history');
-      historyStore = options.historyStore || createPersistentWatchHistoryStore({
-        storageDir,
-        ledgerOptions: options.ledgerOptions
-      });
+      historyStore = options.historyStore || createPersistentWatchHistoryStore({ storageDir, ledgerOptions: options.ledgerOptions });
+    }
+    if (!preferenceStore) {
+      preferenceStore = options.preferenceStore || createPreferenceStore({ storageDir });
     }
     if (!adapter) {
-      const stashSnapshotProvider = options.stashSnapshotProvider
-        || (() => ({ data: { findScenes: { count: 0, scenes: [] } } }));
+      const stashSnapshotProvider = options.stashSnapshotProvider || (() => ({ data: { findScenes: { count: 0, scenes: [] } } }));
       adapter = createWatchHistoryServiceAdapter({
         authService,
         historyStore,
+        preferenceStore,
         stashSnapshotProvider,
         rootAvailability: options.rootAvailability || {},
         instanceId: options.instanceId || 'vreconder-pilot'
@@ -403,8 +361,16 @@ export function createPilotRouter(options = {}) {
     };
   }
 
-  function resolvePairingUrl(req, isHttps) {
-    return resolveLanEndpoints(req, isHttps).pairingUrl;
+  function buildPreferenceSummary() {
+    const items = preferenceStore ? preferenceStore.listPreferences() : [];
+    const byAssetId = preferenceStore ? preferenceStore.toExternalPreferencesByAssetId() : {};
+    let favoritesCount = 0;
+    let dislikedCount = 0;
+    for (const item of items) {
+      if (item.isFavorite) favoritesCount += 1;
+      if (item.isDisliked) dislikedCount += 1;
+    }
+    return { total: items.length, favoritesCount, dislikedCount, items, byAssetId };
   }
 
   async function handlePilotRoutes(req, res, pathname, urlObj, isHttps, baseDir) {
@@ -451,6 +417,7 @@ export function createPilotRouter(options = {}) {
         pilotEnabled: true,
         activeSessionsCount: countActiveSessions(),
         watchSummary: buildWatchSummary(),
+        preferences: buildPreferenceSummary(),
         pairingUrl: endpoints.pairingUrl,
         caOnboardingUrl: endpoints.caOnboardingUrl,
         candidateLanIps: endpoints.candidateLanIps
@@ -542,6 +509,19 @@ export function createPilotRouter(options = {}) {
         return true;
       }
 
+      if (pathname === '/api/preferences' && req.method === 'GET') {
+        const { statusCode, payload } = adapter.handlePreferencesListRequest(reqView, { transport });
+        sendJson(res, statusCode, payload);
+        return true;
+      }
+
+      if (pathname === '/api/preferences' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const { statusCode, payload } = adapter.handlePreferenceRequest(reqView, body, { transport });
+        sendJson(res, statusCode, payload);
+        return true;
+      }
+
       if (pathname === '/api/queue/refresh' && req.method === 'POST') {
         const body = await readJsonBody(req);
         const queueOptions = parseQueueOptions(urlObj, body);
@@ -581,6 +561,7 @@ export function createPilotRouter(options = {}) {
     get pilotEnabled() { return pilotEnabled; },
     get authService() { return authService; },
     get historyStore() { return historyStore; },
+    get preferenceStore() { return preferenceStore; },
     get adapter() { return adapter; },
     setBoundPorts,
     handlePilotRoutes,
