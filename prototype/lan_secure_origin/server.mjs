@@ -196,7 +196,8 @@ export async function createVreconderServer(options = {}) {
       return;
     }
 
-    if (handlePreflightRoutes(req, res, pathname, __dirname, getAllowedRoots(), resolveSecureMediaPath)) {
+    const resolveForPreflight = (p) => (pilot.pilotEnabled && realMediaProvider ? (realMediaProvider.isPathAllowed(p)?.fullPath || null) : resolveSecureMediaPath(p));
+    if (handlePreflightRoutes(req, res, pathname, __dirname, getAllowedRoots(), resolveForPreflight)) {
       return;
     }
 
@@ -430,7 +431,7 @@ export async function createVreconderServer(options = {}) {
           res.end(JSON.stringify({ error: 'REAL_MEDIA_WHITELIST_DENIED', reason: check?.reason || 'Not in real-media whitelist' }));
           return;
         }
-        targetPath = check.resolvedPath || relParam;
+        targetPath = check.fullPath || check.resolvedPath || relParam;
       } else if (relParam) {
         targetPath = resolveSecureMediaPath(relParam);
         if (!targetPath) {

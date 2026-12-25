@@ -160,13 +160,21 @@ try {
 
       const targetVideo = videosRes.json.videos[0];
       const rangeRes = await trustedHttpsRequest(handle.httpsPort, {
-        path: `/video?path=${encodeURIComponent(targetVideo.fullPath)}`,
+        path: `/video?path=${encodeURIComponent(targetVideo.relPath)}`,
         headers: { ...authHeaders, Range: 'bytes=0-1023' },
         ca: caPem
       });
       assert.equal(rangeRes.status, 206, `Expected 206 Partial Content, got ${rangeRes.status}: ${rangeRes.text}`);
       assert.ok(typeof rangeRes.headers['content-range'] === 'string' && rangeRes.headers['content-range'].startsWith('bytes 0-1023/'));
       assert.equal(rangeRes.buffer.length, 1024);
+
+      const admRes = await trustedHttpsRequest(handle.httpsPort, {
+        path: `/api/playback-admission?path=${encodeURIComponent(targetVideo.relPath)}`,
+        headers: authHeaders,
+        ca: caPem
+      });
+      assert.equal(admRes.status, 200, `Expected 200 admission check, got ${admRes.status}: ${admRes.text}`);
+      assert.equal(admRes.json?.allowed, true);
 
       for (const deniedPath of ['unlisted_extra.mp4', '../outside.mp4']) {
         const denyRes = await trustedHttpsRequest(handle.httpsPort, {
