@@ -51,7 +51,7 @@ class MockVideoElement {
     }
   }
   removeAttribute(attr) { if (attr === 'src') this.src = ''; }
-  load() {}
+  load() { this.currentTime = 0; }
   play() { this.paused = false; return Promise.resolve(); }
   pause() { this.paused = true; }
 }
@@ -162,6 +162,7 @@ await test('2. Full lifecycle via MediaController: OPEN, PLAY, throttled WATCH_T
 
   // Pause after 1000ms more active playback (flushes 1000ms tick then PAUSE)
   now += 1000;
+  video.currentTime = 6.5;
   video.emit('pause');
 
   // Spend 10000ms paused -> must NOT count
@@ -173,6 +174,7 @@ await test('2. Full lifecycle via MediaController: OPEN, PLAY, throttled WATCH_T
   now += 2000;
 
   // Seek from 6.5s to 300s (takes 4000ms) -> 2000ms flushed before SEEK_START, 4000ms excluded
+  video.currentTime = 8.5;
   video.emit('seeking');
   now += 4000;
   video.currentTime = 300;
@@ -180,12 +182,14 @@ await test('2. Full lifecycle via MediaController: OPEN, PLAY, throttled WATCH_T
 
   // Stall for 6000ms -> excluded
   now += 1500;
+  video.currentTime = 301.5;
   video.emit('waiting');
   now += 6000;
   video.emit('canplay');
 
   // Play 1000ms then ENDED
   now += 1000;
+  video.currentTime = 302.5;
   video.emit('ended');
 
   // Re-open same or new stream and trigger pagehide -> CLOSE with keepalive: true
@@ -194,6 +198,7 @@ await test('2. Full lifecycle via MediaController: OPEN, PLAY, throttled WATCH_T
   now += 500;
   video.emit('play');
   now += 1200;
+  video.currentTime = 1.2;
   mockWin.emit('pagehide');
 
   await new Promise(r => setTimeout(r, 10));
@@ -273,11 +278,13 @@ await test('4. Generation switching isolates streams and resets seq & activeWatc
   now += 100;
   video.emit('play');
   now += 2000;
+  video.currentTime = 2;
 
   await ctrl.selectVideo('4K/two.mp4');
   now += 100;
   video.emit('play');
   now += 1500;
+  video.currentTime = 1.5;
   collector.close();
 
   await new Promise(r => setTimeout(r, 10));
@@ -523,6 +530,60 @@ await test('9. Background / lock screen (visibilitychange hidden -> 0ms) & pageh
   assert.equal(gen2Total, 1500);
 
   collector.destroy();
+});
+
+await test('10. Regression: frozen/zero media time never credits wall-clock tail across all settlement points', async () => {
+  let now = 8_000_000;
+  const mockDoc = new MockDocument();
+  const mockWin = new MockWindow(mockDoc);
+  const { fetchFn } = createMockFetch(() => ({ ok: true, status: 200 }));
+
+  // 10a. Exact bug repro: 30s video OPEN -> PLAY -> onTimeUpdate(0) -> +8000ms -> onPause() === 0
+  const c1 = new WatchEventCollector({ enabled: true, nowFn: () => now, fetchFn, windowObj: mockWin });
+  c1.open('30s-stuck.mp4', 1, { durationSeconds: 30 });
+  c1.onPlay();
+  c1.onTimeUpdate(0);
+  now += 8000;
+  c1.onPause();
+  assert.equal(c1.activeWatchMs, 0);
+
+  // 10b. Settlement points with stuck media time (0s, and frozen 4s via getMediaTimeFn) credit 0 tail
+  let mediaTime = 0;
+  const c2 = new WatchEventCollector({
+    enabled: true, nowFn: () => now, fetchFn, windowObj: mockWin, getMediaTimeFn: () => mediaTime
+  });
+  for (const settle of [
+    () => c2.onSeeking(),
+    () => c2.onStallStart(),
+    () => c2.onEnded(),
+    () => mockDoc.setHidden(true),
+    () => mockWin.emit('pagehide'),
+    () => c2.close()
+  ]) {
+    mockDoc.hidden = false;
+    mockDoc.visibilityState = 'visible';
+    c2.open('30s-settle.mp4', 1, { durationSeconds: 30 });
+    c2.onPlay();
+    c2.onTimeUpdate(0);
+    now += 8000;
+    settle();
+    assert.equal(c2.activeWatchMs, 0);
+  }
+
+  // 10c. Genuine progression 0 -> 4 -> 8 -> onPause(10) credits 10000ms; frozen +8000ms after resume credits 0
+  c2.open('30s-advance.mp4', 2, { durationSeconds: 30 });
+  c2.onPlay();
+  now += 4000; mediaTime = 4; c2.onTimeUpdate(4);
+  now += 4000; mediaTime = 8; c2.onTimeUpdate(8);
+  now += 2000; mediaTime = 10; c2.onPause(10);
+  assert.equal(c2.activeWatchMs, 10000);
+  c2.onPlay();
+  now += 8000; // mediaTime still 10
+  c2.onPause();
+  assert.equal(c2.activeWatchMs, 10000);
+
+  c1.destroy();
+  c2.destroy();
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed`);

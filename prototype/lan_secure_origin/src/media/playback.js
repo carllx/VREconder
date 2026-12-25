@@ -27,7 +27,8 @@ export class MediaController {
       : (typeof window === 'undefined');
 
     // Issue #34: Optional real player watch event collector
-    this.watchCollector = (options && options.watchCollector) || null;
+    this.watchCollector = null;
+    this.attachWatchCollector(options && options.watchCollector);
 
     this.initListeners();
   }
@@ -38,6 +39,9 @@ export class MediaController {
 
   attachWatchCollector(collector) {
     this.watchCollector = collector || null;
+    if (this.watchCollector && typeof this.watchCollector.setMediaTimeProvider === 'function') {
+      this.watchCollector.setMediaTimeProvider(() => (this.video ? this.video.currentTime : undefined));
+    }
   }
 
   setRemoteLogHook(fn) {
@@ -219,19 +223,21 @@ export class MediaController {
       }
     });
 
+    const currentVideoTime = () => (this.video ? this.video.currentTime : undefined);
+
     this.video.addEventListener('pause', () => {
       if (typeof document !== 'undefined') {
         const elStat = document.getElementById('valPlayStatus');
         if (elStat) { elStat.textContent = 'Paused'; elStat.style.color = '#fbbf24'; }
       }
       if (this.watchCollector && typeof this.watchCollector.onPause === 'function') {
-        this.watchCollector.onPause();
+        this.watchCollector.onPause(currentVideoTime());
       }
     });
 
     this.video.addEventListener('seeking', () => {
       if (this.watchCollector && typeof this.watchCollector.onSeeking === 'function') {
-        this.watchCollector.onSeeking();
+        this.watchCollector.onSeeking(currentVideoTime());
       }
     });
 
@@ -243,13 +249,13 @@ export class MediaController {
 
     this.video.addEventListener('waiting', () => {
       if (this.watchCollector && typeof this.watchCollector.onStallStart === 'function') {
-        this.watchCollector.onStallStart();
+        this.watchCollector.onStallStart(currentVideoTime());
       }
     });
 
     this.video.addEventListener('stalled', () => {
       if (this.watchCollector && typeof this.watchCollector.onStallStart === 'function') {
-        this.watchCollector.onStallStart();
+        this.watchCollector.onStallStart(currentVideoTime());
       }
     });
 
@@ -261,7 +267,7 @@ export class MediaController {
 
     this.video.addEventListener('ended', () => {
       if (this.watchCollector && typeof this.watchCollector.onEnded === 'function') {
-        this.watchCollector.onEnded();
+        this.watchCollector.onEnded(currentVideoTime());
       }
     });
 
@@ -299,6 +305,9 @@ export class MediaController {
 
     // 2. Explicit previous source teardown
     if (this.video) {
+      if (this.watchCollector && typeof this.watchCollector.close === 'function') {
+        this.watchCollector.close({ currentTime: this.video.currentTime });
+      }
       try {
         if (!this.video.paused) {
           this.video.pause();

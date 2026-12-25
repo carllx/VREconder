@@ -63,6 +63,10 @@ export class WatchEventCollector {
     this._nowFn = typeof options.nowFn === 'function'
       ? options.nowFn
       : () => Date.now();
+    this._getMediaTimeFn = typeof options.getMediaTimeFn === 'function'
+      ? options.getMediaTimeFn
+      : null;
+    this._allowWallClockFallback = options.allowWallClockFallback === true;
     this._windowObj = options.windowObj !== undefined
       ? options.windowObj
       : (typeof window !== 'undefined' ? window : null);
@@ -90,6 +94,7 @@ export class WatchEventCollector {
     this._lastEmittedTickAtMs = null;
     this._lastMediaTimeSec = null;
     this._pendingActiveMs = 0;
+    this._mediaTimeMode = Boolean(this._getMediaTimeFn);
 
     // Bounded retry buffer of { event, attempts }
     this._queue = [];
@@ -152,10 +157,14 @@ export class WatchEventCollector {
     if (!this.isHidden) return;
     this.isHidden = false;
     if (this._isActivelyPlaying()) {
-      this._lastActiveAtMs = now;
-      this._lastEmittedTickAtMs = now;
-      this._lastMediaTimeSec = null;
-      this._pendingActiveMs = 0;
+      this._resetActiveTiming(now);
+    }
+  }
+
+  setMediaTimeProvider(fn) {
+    this._getMediaTimeFn = typeof fn === 'function' ? fn : null;
+    if (this._getMediaTimeFn) {
+      this._mediaTimeMode = true;
     }
   }
 
@@ -167,23 +176,84 @@ export class WatchEventCollector {
     return this.isOpen && this.isPlaying && !this.isPaused && !this.isSeeking && !this.isStalled && !this.isHidden;
   }
 
+  _resolveMediaTime(currentTime) {
+    if (currentTime !== undefined) return currentTime;
+    return typeof this._getMediaTimeFn === 'function' ? this._getMediaTimeFn() : undefined;
+  }
+
   _resetActiveTiming(now = null) {
     this._lastActiveAtMs = now;
     if (now !== null) {
       this._lastEmittedTickAtMs = now;
     }
-    this._lastMediaTimeSec = null;
+    const sampled = now !== null && typeof this._getMediaTimeFn === 'function'
+      ? this._getMediaTimeFn()
+      : null;
+    this._lastMediaTimeSec = (typeof sampled === 'number' && Number.isFinite(sampled) && sampled >= 0)
+      ? sampled
+      : null;
     this._pendingActiveMs = 0;
   }
 
-  _consumeActiveDelta(now) {
+  _recordMediaSample(now, currentTime) {
+    const resolvedTime = this._resolveMediaTime(currentTime);
+    if (this._lastActiveAtMs === null) {
+      this._lastActiveAtMs = now;
+    }
+    const wallDeltaMs = Math.max(0, Math.round(now - this._lastActiveAtMs));
+
+    if (resolvedTime === undefined) {
+      // Stuck at 0 with no media-time progression must never credit wall-clock tail
+      if (this._lastMediaTimeSec === 0 || (this._mediaTimeMode && !this._allowWallClockFallback && this._lastMediaTimeSec === null)) {
+        this._lastActiveAtMs = now;
+        return 0;
+      }
+      this._pendingActiveMs += wallDeltaMs;
+      this._lastActiveAtMs = now;
+      return wallDeltaMs;
+    }
+
+    if (typeof resolvedTime !== 'number' || !Number.isFinite(resolvedTime) || resolvedTime < 0) {
+      // Invalid numeric sample: consume wall window as 0ms so it cannot inflate later
+      this._lastActiveAtMs = now;
+      return null;
+    }
+
+    this._mediaTimeMode = true;
+    let deltaMs = 0;
+    if (this._lastMediaTimeSec === null) {
+      if (resolvedTime > 0) {
+        deltaMs = Math.min(wallDeltaMs, Math.round(resolvedTime * 1000) + MEDIA_TIME_TOLERANCE_MS);
+      }
+    } else if (resolvedTime > this._lastMediaTimeSec) {
+      const deltaMediaSec = resolvedTime - this._lastMediaTimeSec;
+      deltaMs = Math.min(wallDeltaMs, Math.round(deltaMediaSec * 1000) + MEDIA_TIME_TOLERANCE_MS);
+    } else if (resolvedTime < this._lastMediaTimeSec) {
+      if (
+        !this.isSeeking &&
+        typeof this.durationSeconds === 'number' &&
+        Number.isFinite(this.durationSeconds) &&
+        this.durationSeconds > 0
+      ) {
+        const loopDeltaSec = (this.durationSeconds - this._lastMediaTimeSec) + resolvedTime;
+        if (loopDeltaSec > 0) {
+          deltaMs = Math.min(Math.round(wallDeltaMs * 1.5), Math.round(loopDeltaSec * 1000));
+        }
+      }
+    }
+    this._lastMediaTimeSec = resolvedTime;
+    this._lastActiveAtMs = now;
+    this._pendingActiveMs += deltaMs;
+    return deltaMs;
+  }
+
+  _consumeActiveDelta(now, currentTime) {
     if (!this._isActivelyPlaying() || this._lastActiveAtMs === null) {
       return 0;
     }
-    const tailMs = Math.max(0, Math.round(now - this._lastActiveAtMs));
-    const delta = this._pendingActiveMs + tailMs;
+    this._recordMediaSample(now, currentTime);
+    const delta = this._pendingActiveMs;
     this._pendingActiveMs = 0;
-    this._lastActiveAtMs = now;
     this.activeWatchMs += delta;
     return delta;
   }
@@ -219,8 +289,8 @@ export class WatchEventCollector {
     return event;
   }
 
-  _flushPendingActiveTick(now) {
-    const delta = this._consumeActiveDelta(now);
+  _flushPendingActiveTick(now, currentTime) {
+    const delta = this._consumeActiveDelta(now, currentTime);
     if (delta > 0) {
       this._lastEmittedTickAtMs = now;
       this._emit(WATCH_EVENT_TYPE.WATCH_TICK, now, { extra: { activeDeltaMs: delta } });
@@ -254,6 +324,7 @@ export class WatchEventCollector {
     this._lastEmittedTickAtMs = null;
     this._lastMediaTimeSec = null;
     this._pendingActiveMs = 0;
+    this._mediaTimeMode = Boolean(this._getMediaTimeFn);
 
     return this._emit(WATCH_EVENT_TYPE.OPEN, now);
   }
@@ -297,43 +368,8 @@ export class WatchEventCollector {
       this._lastActiveAtMs = now;
     }
 
-    const wallDeltaMs = Math.max(0, Math.round(now - this._lastActiveAtMs));
-
-    if (currentTime === undefined) {
-      // Legacy no-argument call path for unit tests
-      this._pendingActiveMs += wallDeltaMs;
-      this._lastActiveAtMs = now;
-    } else if (typeof currentTime !== 'number' || !Number.isFinite(currentTime) || currentTime < 0) {
-      // Invalid numeric sample: consume wall window as 0ms so it cannot inflate later
-      this._lastActiveAtMs = now;
+    if (this._recordMediaSample(now, currentTime) === null) {
       return null;
-    } else {
-      let deltaMs = 0;
-      if (this._lastMediaTimeSec === null) {
-        if (currentTime > 0) {
-          deltaMs = Math.min(wallDeltaMs, Math.round(currentTime * 1000) + MEDIA_TIME_TOLERANCE_MS);
-        }
-      } else if (currentTime > this._lastMediaTimeSec) {
-        const deltaMediaSec = currentTime - this._lastMediaTimeSec;
-        deltaMs = Math.min(wallDeltaMs, Math.round(deltaMediaSec * 1000) + MEDIA_TIME_TOLERANCE_MS);
-      } else if (currentTime < this._lastMediaTimeSec) {
-        if (
-          !this.isSeeking &&
-          typeof this.durationSeconds === 'number' &&
-          Number.isFinite(this.durationSeconds) &&
-          this.durationSeconds > 0
-        ) {
-          const loopDeltaSec = (this.durationSeconds - this._lastMediaTimeSec) + currentTime;
-          if (loopDeltaSec > 0) {
-            const maxLoopMs = Math.round(wallDeltaMs * 1.5);
-            deltaMs = Math.min(maxLoopMs, Math.round(loopDeltaSec * 1000));
-          }
-        }
-      }
-      // If currentTime === _lastMediaTimeSec (frozen/stalled), deltaMs stays 0
-      this._lastMediaTimeSec = currentTime;
-      this._lastActiveAtMs = now;
-      this._pendingActiveMs += deltaMs;
     }
 
     if (now - this._lastEmittedTickAtMs < this.tickIntervalMs) {
@@ -350,11 +386,11 @@ export class WatchEventCollector {
     return this._emit(WATCH_EVENT_TYPE.WATCH_TICK, now, { extra: { activeDeltaMs: delta } });
   }
 
-  onPause() {
+  onPause(currentTime) {
     if (!this.enabled || !this.isOpen || this.isPaused || !this.isPlaying) return null;
     const now = this._nowFn();
     if (this._isActivelyPlaying()) {
-      this._flushPendingActiveTick(now);
+      this._flushPendingActiveTick(now, currentTime);
     }
     this.isPaused = true;
     this.isPlaying = false;
@@ -362,11 +398,11 @@ export class WatchEventCollector {
     return this._emit(WATCH_EVENT_TYPE.PAUSE, now);
   }
 
-  onSeeking() {
+  onSeeking(currentTime) {
     if (!this.enabled || !this.isOpen || this.isSeeking) return null;
     const now = this._nowFn();
     if (this._isActivelyPlaying()) {
-      this._flushPendingActiveTick(now);
+      this._flushPendingActiveTick(now, currentTime);
     }
     this.isSeeking = true;
     this._resetActiveTiming(null);
@@ -383,11 +419,11 @@ export class WatchEventCollector {
     return this._emit(WATCH_EVENT_TYPE.SEEK_END, now);
   }
 
-  onStallStart() {
+  onStallStart(currentTime) {
     if (!this.enabled || !this.isOpen || this.isStalled) return null;
     const now = this._nowFn();
     if (this._isActivelyPlaying()) {
-      this._flushPendingActiveTick(now);
+      this._flushPendingActiveTick(now, currentTime);
     }
     this.isStalled = true;
     this._resetActiveTiming(null);
@@ -404,10 +440,10 @@ export class WatchEventCollector {
     return this._emit(WATCH_EVENT_TYPE.STALL_END, now);
   }
 
-  onEnded() {
+  onEnded(currentTime) {
     if (!this.enabled || !this.isOpen) return null;
     const now = this._nowFn();
-    const delta = this._consumeActiveDelta(now);
+    const delta = this._consumeActiveDelta(now, currentTime);
     this.isPlaying = false;
     this.isPaused = false;
     this.isSeeking = false;
@@ -418,10 +454,10 @@ export class WatchEventCollector {
     });
   }
 
-  close({ keepalive = false } = {}) {
+  close({ keepalive = false, currentTime } = {}) {
     if (!this.enabled || !this.isOpen) return null;
     const now = this._nowFn();
-    const delta = this._consumeActiveDelta(now);
+    const delta = this._consumeActiveDelta(now, currentTime);
     this.isOpen = false;
     this.isPlaying = false;
     this.isPaused = false;
