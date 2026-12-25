@@ -214,10 +214,11 @@ export async function runPilotPreflight(options = {}) {
     errors.push(`Certificate check failed: ${err.message}`);
   }
 
-  let syntheticMedia = { ok: true, mediaDir: paths.mediaDir, fixtures: [], skipped: Boolean(options.realMedia && !legacy) };
-  if (options.realMedia && !legacy) {
+  const skipSynthetic = Boolean((options.realMedia || options.controlledDir) && !legacy);
+  let syntheticMedia = { ok: true, mediaDir: paths.mediaDir, fixtures: [], skipped: skipSynthetic };
+  if (skipSynthetic) {
     fs.mkdirSync(paths.mediaDir, { recursive: true });
-  } else if (!options.realMedia || legacy) {
+  } else {
     if (ffmpeg.ok) {
       try {
         syntheticMedia = ensureSyntheticMediaFixtures(paths.mediaDir, { forceRegenerate: Boolean(options.forceRegenerate) });
@@ -294,8 +295,12 @@ export async function startIsolatedPilot(options = {}) {
     throw new Error(`Pilot already running with PID ${existingPid.pid} (${paths.pidFile})`);
   }
 
-  const realMedia = !legacy && Boolean(options.realMedia);
-  const pilotStorageDir = realMedia ? path.join(paths.storageDir, 'real_media') : paths.storageDir;
+  const controlledDir = !legacy && Boolean(options.controlledDir);
+  const realMedia = !legacy && !controlledDir && Boolean(options.realMedia);
+  const authorizedRoots = Array.isArray(options.authorizedRoots) ? options.authorizedRoots.map((r) => String(r).trim()).filter(Boolean) : [];
+  const initialActiveRoot = options.initialActiveRoot || authorizedRoots[0] || null;
+  const controlledStorageDir = path.join(paths.storageDir, 'controlled_dir');
+  const pilotStorageDir = controlledDir ? controlledStorageDir : (realMedia ? path.join(paths.storageDir, 'real_media') : paths.storageDir);
   let realMediaProvider = null;
   let catalogProvider = null;
 
@@ -348,7 +353,7 @@ export async function startIsolatedPilot(options = {}) {
     }
     realMediaProvider = createRealMediaTrialProvider({ config: trialConfig, storageDir: pilotStorageDir, existingAdmissionsByPath });
     catalogProvider = realMediaProvider;
-  } else if (!legacy) {
+  } else if (!legacy && !controlledDir) {
     catalogProvider = createPilotSyntheticCatalogProvider({ mediaDir: paths.mediaDir });
   }
 
@@ -358,13 +363,14 @@ export async function startIsolatedPilot(options = {}) {
     httpsPort,
     certsDir: paths.certsDir,
     dataDir: pilotStorageDir,
-    mediaRoot: paths.mediaDir,
+    mediaRoot: (controlledDir && initialActiveRoot) ? initialActiveRoot : paths.mediaDir,
     autoScan: false,
     disableHeartbeat: options.disableHeartbeat ?? true,
     quiet: options.quiet ?? true,
     pilot: {
       enabled: !legacy,
       storageDir: pilotStorageDir,
+      ...(controlledDir ? { controlledDir: true, authorizedRoots, initialActiveRoot } : {}),
       ...(catalogProvider ? {
         stashSnapshotProvider: catalogProvider.stashSnapshotProvider,
         rootAvailability: catalogProvider.rootAvailability,
@@ -376,7 +382,7 @@ export async function startIsolatedPilot(options = {}) {
 
   const pidRecord = {
     pid: process.pid, host: server.host, httpPort: server.httpPort, httpsPort: server.httpsPort,
-    legacy, realMedia, pilotEnabled: !legacy, pilotDir: paths.pilotDir,
+    legacy, realMedia, controlledDir, pilotEnabled: !legacy, pilotDir: paths.pilotDir,
     certsDir: paths.certsDir, mediaDir: paths.mediaDir, storageDir: pilotStorageDir,
     startedAt: new Date().toISOString()
   };
@@ -491,21 +497,23 @@ export async function getIsolatedPilotStatus(options = {}) {
 function parseCliArgs(argv) {
   const flags = {
     start: false, stop: false, status: false, prepareOnly: false, lanPreview: false,
-    legacy: false, lan: false, json: false, realMedia: false
+    legacy: false, lan: false, json: false, realMedia: false, controlledDir: false
   };
   const boolFlags = {
     '--start': 'start', '--stop': 'stop', '--status': 'status',
     '--prepare-only': 'prepareOnly', '--lan-preview': 'lanPreview',
-    '--legacy': 'legacy', '--lan': 'lan', '--json': 'json', '--real-media': 'realMedia'
+    '--legacy': 'legacy', '--lan': 'lan', '--json': 'json', '--real-media': 'realMedia',
+    '--controlled-dir': 'controlledDir'
   };
   const valFlags = {
     '--pilot-dir': 'pilotDir', '--http-port': 'httpPort', '--https-port': 'httpsPort',
     '--real-roots': 'realRoots', '--real-files': 'realFiles', '--max-trial-items': 'maxTrialItems',
+    '--authorized-roots': 'authorizedRoots',
     '--admission-cache': 'admissionCachePath', '--health-registry': 'healthRegistryPath',
     '--provisional-admissions': 'provisionalAdmissionsPath'
   };
   const intKeys = new Set(['httpPort', 'httpsPort', 'maxTrialItems']);
-  const csvKeys = new Set(['realRoots', 'realFiles']);
+  const csvKeys = new Set(['realRoots', 'realFiles', 'authorizedRoots']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (boolFlags[arg]) flags[boolFlags[arg]] = true;
@@ -529,6 +537,8 @@ async function runCli(argv) {
     legacy: flags.legacy,
     lan: flags.lan,
     realMedia: flags.realMedia,
+    controlledDir: flags.controlledDir,
+    authorizedRoots: flags.authorizedRoots,
     realRoots: flags.realRoots,
     realFiles: flags.realFiles,
     maxTrialItems: Number.isFinite(flags.maxTrialItems) ? flags.maxTrialItems : undefined,

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -6,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createVreconderServer } from './server.mjs';
+import { startIsolatedPilot } from './pilot-launcher.mjs';
 import { createControlledDirectoryManager } from './src/server/controlled-directory-router.mjs';
 import { initControlledDirectoryBrowser, refreshControlledDirectoryBrowser } from './src/controls/controller-directory-browser.js';
 
@@ -333,6 +335,39 @@ try {
     } finally {
       globalThis.document = prevDoc;
       globalThis.fetch = prevFetch;
+    }
+  });
+
+  await test('4. Full controlledDir pilot loop: startIsolatedPilot -> /api/videos -> /video Range 206 -> directory switch -> /api/videos', async () => {
+    const pilotDir = path.join(env.base, 'pilot-loop');
+    const root1 = path.join(env.base, 'loop_root1');
+    const root2 = path.join(env.base, 'loop_root2');
+    fs.mkdirSync(root1, { recursive: true });
+    fs.mkdirSync(root2, { recursive: true });
+    const clipA1 = path.join(root1, 'loop_a1.mp4');
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-t', '1', '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=24', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', '-shortest', clipA1], { timeout: 30000 });
+    fs.copyFileSync(clipA1, path.join(root1, 'loop_a2.mp4'));
+    fs.copyFileSync(clipA1, path.join(root2, 'loop_b1.mp4'));
+    const handle = await startIsolatedPilot({ pilotDir, httpPort: 0, httpsPort: 0, controlledDir: true, authorizedRoots: [root1, root2], quiet: true });
+    try {
+      const list1 = await request('https', handle.httpsPort, { path: '/api/videos' });
+      assert.equal(list1.status, 200);
+      assert.equal(list1.json.count, 2);
+      assert.deepEqual(list1.json.videos.map((v) => v.name).sort(), ['loop_a1.mp4', 'loop_a2.mp4']);
+      const range1 = await request('https', handle.httpsPort, { path: '/video?path=loop_a1.mp4', headers: { Range: 'bytes=0-511' } });
+      assert.equal(range1.status, 206);
+      assert.ok(String(range1.headers['content-range'] || '').startsWith('bytes 0-511/'));
+      const sel = await request('https', handle.httpsPort, { method: 'POST', path: '/api/controlled-directory/select', body: { activeRoot: root2 } });
+      assert.equal(sel.status, 200);
+      assert.equal(sel.json.activeRoot, path.resolve(root2));
+      const list2 = await request('https', handle.httpsPort, { path: '/api/videos' });
+      assert.equal(list2.status, 200);
+      assert.equal(list2.json.count, 1);
+      assert.equal(list2.json.videos[0].name, 'loop_b1.mp4');
+      const range2 = await request('https', handle.httpsPort, { path: '/video?path=loop_b1.mp4', headers: { Range: 'bytes=0-511' } });
+      assert.equal(range2.status, 206);
+    } finally {
+      await handle.stop();
     }
   });
 } finally {

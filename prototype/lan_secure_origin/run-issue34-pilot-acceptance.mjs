@@ -31,6 +31,7 @@ const PILOT_SUITES = [
   { id: 'real-e2e', file: 'prototype/lan_secure_origin/test-real-media-e2e-launcher.mjs' },
   { id: 'real-cli', file: 'prototype/lan_secure_origin/test-real-media-cli-real-start.mjs' },
   { id: 'ctrl-dir', file: 'prototype/lan_secure_origin/test-controlled-directory-browser.mjs' },
+  { id: 'reg-bridge', file: 'prototype/lan_secure_origin/test-preflight-registry-bridge.mjs' },
   { id: 'batch-prb', file: 'prototype/lan_secure_origin/test-batch-probe-manifest.mjs' },
   { id: 'pilot-queue', file: 'prototype/lan_secure_origin/test-pilot-queue-client.mjs' },
   { id: 'pilot-https', file: 'prototype/lan_secure_origin/test-pilot-https-pairing.mjs' },

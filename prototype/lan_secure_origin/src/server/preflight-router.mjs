@@ -1,24 +1,52 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runDryRunInventory } from '../normalization/inventory-scanner.mjs';
 import { NormalizationEngine } from '../normalization/normalization-engine.mjs';
-import { DeviceProbeCache } from '../preflight/device-probe-cache.mjs';
+import { DeviceProbeCache, hydrateDeviceProbeCacheFromRegistry } from '../preflight/device-probe-cache.mjs';
 import { preflightIncomingMedia } from '../preflight/intake-preflight.mjs';
 import { getMediaFingerprint } from '../normalization/fingerprint.mjs';
 import { recordIncident } from '../telemetry/incident-store.mjs';
 
+const PROTOTYPE_BASE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const probeCache = new DeviceProbeCache();
 const engine = new NormalizationEngine({ executionEnabled: false });
 const admissionCache = new Map();
+
+export function hydrateAdmissionFromRegistry(options = {}) {
+  const targetCache = options.probeCache || probeCache;
+  const stats = hydrateDeviceProbeCacheFromRegistry({
+    probeCache: targetCache,
+    baseDir: options.baseDir || PROTOTYPE_BASE_DIR,
+    factsCachePath: options.factsCachePath,
+    clientFamily: options.clientFamily
+  });
+  if (targetCache === probeCache) {
+    admissionCache.clear();
+  }
+  return stats;
+}
+
+try {
+  const initStats = hydrateAdmissionFromRegistry();
+  if (initStats.imported > 0 || initStats.invalidated > 0) {
+    console.log(`[PreflightRouter] Hydrated ${initStats.imported} PASS_VIDEO records from media_health_registry.jsonl (invalidated: ${initStats.invalidated})`);
+  }
+} catch (err) {
+  console.warn('[PreflightRouter] Failed to hydrate probe cache from registry:', err.message);
+}
+
+export { hydrateDeviceProbeCacheFromRegistry };
 
 /**
  * Check if a file is admitted for Safari playback based on Issue #21 compatibility authority.
  * Keyed in-memory by file fingerprint (canonicalPath, size, mtimeMs).
  *
  * @param {string} filePath
+ * @param {object} [options]
  * @returns {Promise<{ allowed: boolean, classification: string, reason: string, matchedEnvelopeId: string | null, allowedNextActions: string[] }>}
  */
-export async function checkPlaybackAdmission(filePath) {
+export async function checkPlaybackAdmission(filePath, options = {}) {
   if (!filePath || !fs.existsSync(filePath)) {
     return {
       allowed: false,
@@ -40,12 +68,16 @@ export async function checkPlaybackAdmission(filePath) {
     };
   }
 
-  if (admissionCache.has(fp.fingerprintId)) {
+  const activeProbeCache = options.probeCache || probeCache;
+  const clientFamily = options.clientFamily || 'safari-ios';
+  const useAdmissionCache = !options.probeCache && !options.bypassAdmissionCache;
+
+  if (useAdmissionCache && admissionCache.has(fp.fingerprintId)) {
     return admissionCache.get(fp.fingerprintId);
   }
 
   try {
-    const decision = await preflightIncomingMedia(fp.canonicalPath, { probeCache });
+    const decision = await preflightIncomingMedia(fp.canonicalPath, { probeCache: activeProbeCache, clientFamily });
     const allowed = Boolean(decision && decision.mayPromoteToVrReady);
     const result = {
       allowed,
@@ -54,7 +86,9 @@ export async function checkPlaybackAdmission(filePath) {
       matchedEnvelopeId: (decision && decision.matchedEnvelopeId) || null,
       allowedNextActions: (decision && decision.allowedNextActions) || []
     };
-    admissionCache.set(fp.fingerprintId, result);
+    if (useAdmissionCache) {
+      admissionCache.set(fp.fingerprintId, result);
+    }
 
     if (!allowed) {
       try {

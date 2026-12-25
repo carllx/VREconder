@@ -9,6 +9,14 @@
 export const BATCH_PROBE_MANIFEST_VERSION = '1.0.0';
 export const HARD_MAX_BATCH_SAMPLES = 8;
 export const DEFAULT_PROBE_TIMEOUT_SEC = 15;
+export const DEFAULT_PROBE_TIMEOUT_MS = DEFAULT_PROBE_TIMEOUT_SEC * 1000;
+export const MAX_PROBE_TIMEOUT_MS = 60000;
+
+export const PROBE_OUTCOMES = Object.freeze({
+  PASS_VIDEO: 'PASS_VIDEO',
+  FAIL: 'FAIL',
+  TIMEOUT: 'TIMEOUT'
+});
 
 const PASS_VERDICTS = new Set(['PASS_VIDEO', 'PASS', 'PLAYABLE']);
 
@@ -26,10 +34,14 @@ function normalizeManifestEntry(item, index) {
   }
 
   const category = String(item.category || 'uncategorized').trim();
-  const timeoutRaw = Number(item.targetTimeoutSec);
-  const targetTimeoutSec = Number.isFinite(timeoutRaw) && timeoutRaw > 0
-    ? Math.min(Math.round(timeoutRaw), 60)
-    : DEFAULT_PROBE_TIMEOUT_SEC;
+  const timeoutMsRaw = Number(item.timeoutMs);
+  const timeoutSecRaw = Number(item.targetTimeoutSec);
+  const timeoutMs = Number.isFinite(timeoutMsRaw) && timeoutMsRaw > 0
+    ? Math.min(Math.round(timeoutMsRaw), MAX_PROBE_TIMEOUT_MS)
+    : (Number.isFinite(timeoutSecRaw) && timeoutSecRaw > 0
+      ? Math.min(Math.round(timeoutSecRaw), 60) * 1000
+      : DEFAULT_PROBE_TIMEOUT_MS);
+  const targetTimeoutSec = Math.max(1, Math.round(timeoutMs / 1000));
 
   return {
     index,
@@ -39,6 +51,7 @@ function normalizeManifestEntry(item, index) {
     label: item.label ? String(item.label).trim() : id,
     expectedDisposition: item.expectedDisposition ? String(item.expectedDisposition).trim() : null,
     targetTimeoutSec,
+    timeoutMs,
     probeMode: 'centralized_batch'
   };
 }
@@ -169,6 +182,7 @@ export function summarizeBatchProbeResults(input) {
     total,
     passedCount,
     failedCount,
+    timedOutCount: byVerdict[PROBE_OUTCOMES.TIMEOUT] || 0,
     passRate,
     allPassed: total > 0 && failedCount === 0,
     byVerdict,

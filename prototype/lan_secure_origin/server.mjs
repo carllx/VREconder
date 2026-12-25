@@ -19,6 +19,7 @@ import { recordIncident } from './src/telemetry/incident-store.mjs';
 import { handleMediaHealthRoutes } from './src/health/media-health-router.mjs';
 import { createPilotRouter } from './src/server/pilot-router.mjs';
 import { createPilotDiagnosticsHandler } from './src/server/pilot-diagnostics-router.mjs';
+import { createServerControlledDirectory, resolveControlledMediaPath } from './src/server/controlled-directory-router.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -48,28 +49,8 @@ function getAllowedRoots() {
   return roots;
 }
 
-function resolveSecureMediaPath(relParam) {
-  if (!relParam) return null;
-  const roots = getAllowedRoots();
-
-  for (const root of roots) {
-    const resolved = path.resolve(root, relParam);
-    const relToRoot = path.relative(root, resolved);
-    if (!relToRoot.startsWith('..') && !path.isAbsolute(relToRoot) && fs.existsSync(resolved)) {
-      return resolved;
-    }
-  }
-
-  for (const root of roots) {
-    const parentDir = path.dirname(root);
-    const resolved = path.resolve(parentDir, relParam);
-    const relToParent = path.relative(parentDir, resolved);
-    if (!relToParent.startsWith('..') && !path.isAbsolute(relToParent) && fs.existsSync(resolved)) {
-      return resolved;
-    }
-  }
-
-  return null;
+function resolveSecureMediaPath(relParam, controlledManager = null) {
+  return resolveControlledMediaPath(relParam, controlledManager, getAllowedRoots());
 }
 
 function listenServer(server, port, host) {
@@ -115,14 +96,6 @@ export async function createVreconderServer(options = {}) {
   const disableHeartbeat = Boolean(options.disableHeartbeat);
   const quiet = Boolean(options.quiet);
 
-  const pilot = createPilotRouter({
-    enabled: false,
-    baseDir: dataDir,
-    ...(options.pilot || {})
-  });
-  const realMediaProvider = options.pilot?.realMediaProvider || null;
-  const handlePilotDiagnosticsRoute = createPilotDiagnosticsHandler({ quiet });
-
   const sseClients = new Set();
   function broadcastCalibrationEvent(payload) {
     const msg = `data: ${JSON.stringify(payload)}\n\n`;
@@ -134,6 +107,18 @@ export async function createVreconderServer(options = {}) {
       }
     }
   }
+
+  const controlledManager = createServerControlledDirectory(options.pilot, dataDir, {
+    setActiveMediaRoot, getCachedVideos, broadcastCalibrationEvent
+  });
+  const pilot = createPilotRouter({
+    enabled: false,
+    baseDir: dataDir,
+    ...(options.pilot || {}),
+    ...(controlledManager ? { controlledDirectoryManager: controlledManager } : {})
+  });
+  const realMediaProvider = options.pilot?.realMediaProvider || null;
+  const handlePilotDiagnosticsRoute = createPilotDiagnosticsHandler({ quiet });
 
   let latestTelemetry = null;
   let lastLoggedPerfWindowSeq = -1;
@@ -196,7 +181,7 @@ export async function createVreconderServer(options = {}) {
       return;
     }
 
-    const resolveForPreflight = (p) => (pilot.pilotEnabled && realMediaProvider ? (realMediaProvider.isPathAllowed(p)?.fullPath || null) : resolveSecureMediaPath(p));
+    const resolveForPreflight = (p) => (pilot.pilotEnabled && realMediaProvider ? (realMediaProvider.isPathAllowed(p)?.fullPath || null) : resolveSecureMediaPath(p, controlledManager));
     if (handlePreflightRoutes(req, res, pathname, __dirname, getAllowedRoots(), resolveForPreflight)) {
       return;
     }
@@ -412,6 +397,9 @@ export async function createVreconderServer(options = {}) {
       if (pilot.pilotEnabled && realMediaProvider) {
         payload = realMediaProvider.listAllowedVideos();
       } else {
+        if (controlledManager?.activeRoot && getActiveMediaRoot() !== controlledManager.activeRoot) {
+          setActiveMediaRoot(controlledManager.activeRoot);
+        }
         let videos = getCachedVideos();
         if (videos.length === 0) videos = scanRealVRVideos();
         payload = { mediaRoot: getActiveMediaRoot(), count: videos.length, videos };
@@ -433,7 +421,7 @@ export async function createVreconderServer(options = {}) {
         }
         targetPath = check.fullPath || check.resolvedPath || relParam;
       } else if (relParam) {
-        targetPath = resolveSecureMediaPath(relParam);
+        targetPath = resolveSecureMediaPath(relParam, controlledManager);
         if (!targetPath) {
           if (!quiet) console.warn(`[Security] Path outside allowed roots or missing: ${relParam}`);
           res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -517,7 +505,9 @@ export async function createVreconderServer(options = {}) {
   if (!disableHttps) {
     ensureCertificates(certsDir);
   }
-  if (options.mediaRoot) {
+  if (controlledManager?.activeRoot) {
+    setActiveMediaRoot(controlledManager.activeRoot);
+  } else if (options.mediaRoot) {
     setActiveMediaRoot(options.mediaRoot);
   } else if (autoScan) {
     scanRealVRVideos();

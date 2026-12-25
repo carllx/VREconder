@@ -62,45 +62,26 @@ function lookupPathRecord(store, filePath, stat) {
 function classifyMediaItem(filePath, stat, admissionsByPath, failedByPath) {
   const failed = lookupPathRecord(failedByPath, filePath, stat);
   if (failed && (failed === true || failed.failed === true || failed.allowed !== true)) {
-    return {
-      status: 'FAILED',
-      reason: failed.reason || failed.error || 'PLAYBACK_FAILED',
-      classification: failed.classification || 'PLAYBACK_FAILED'
-    };
+    return { status: 'FAILED', reason: failed.reason || failed.error || 'PLAYBACK_FAILED', classification: failed.classification || 'PLAYBACK_FAILED' };
   }
-
   const admission = lookupPathRecord(admissionsByPath, filePath, stat);
   if (admission && admission.allowed === false) {
-    return {
-      status: 'FAILED',
-      reason: admission.reason || admission.classification || 'ADMISSION_REJECTED',
-      classification: admission.classification || 'ADMISSION_REJECTED'
-    };
+    return { status: 'FAILED', reason: admission.reason || admission.classification || 'ADMISSION_REJECTED', classification: admission.classification || 'ADMISSION_REJECTED' };
   }
-
-  if (admission && admission.allowed === true) {
-    const sizeDrifted = typeof admission.size === 'number' && admission.size !== stat.size;
-    const mtimeDrifted = typeof admission.mtimeMs === 'number'
-      && Math.abs(admission.mtimeMs - stat.mtimeMs) > 1;
+  const isEstimated = Boolean(admission && (admission.status === 'ESTIMATED_PLAYABLE' || admission.classification === 'ESTIMATED_PLAYABLE' || admission.estimatedPlayable === true));
+  if (admission && admission.allowed === true && !isEstimated) {
+    const expectedSize = typeof admission.size === 'number' ? admission.size : (typeof admission.sizeBytes === 'number' ? admission.sizeBytes : null);
+    const sizeDrifted = expectedSize !== null && expectedSize !== stat.size;
+    const mtimeDrifted = typeof admission.mtimeMs === 'number' && Math.abs(admission.mtimeMs - stat.mtimeMs) > 1;
     if (sizeDrifted || mtimeDrifted) {
-      return {
-        status: 'PENDING_VERIFY',
-        reason: 'EVIDENCE_DRIFTED',
-        classification: 'EVIDENCE_DRIFTED'
-      };
+      return { status: 'PENDING_VERIFY', reason: 'EVIDENCE_DRIFTED', classification: 'EVIDENCE_DRIFTED' };
     }
-    return {
-      status: 'PLAYABLE',
-      reason: admission.reason || 'ADMITTED',
-      classification: admission.classification || 'ADMITTED'
-    };
+    return { status: 'PLAYABLE', reason: admission.reason || 'ADMITTED', classification: admission.classification || 'ADMITTED' };
   }
-
-  return {
-    status: 'PENDING_VERIFY',
-    reason: 'UNVERIFIED',
-    classification: 'UNVERIFIED'
-  };
+  if (isEstimated) {
+    return { status: 'PENDING_VERIFY', reason: admission.reason || 'ESTIMATED_PLAYABLE', classification: 'ESTIMATED_PLAYABLE', estimatedPlayable: true };
+  }
+  return { status: 'PENDING_VERIFY', reason: 'UNVERIFIED', classification: 'UNVERIFIED' };
 }
 
 /**
@@ -300,4 +281,42 @@ export async function handleControlledDirectoryRoute(
   }
 
   return false;
+}
+
+/** Resolves a media path against controlledDirectoryManager or fallback roots. */
+export function resolveControlledMediaPath(relParam, manager, fallbackRoots = []) {
+  if (!relParam) return null;
+  if (manager) {
+    for (const root of [manager.activeRoot, ...manager.authorizedRoots].filter(Boolean)) {
+      const resolved = path.resolve(root, relParam);
+      if (manager.isAuthorized(resolved) && fs.existsSync(resolved)) return resolved;
+    }
+    return null;
+  }
+  for (const base of [...fallbackRoots, ...fallbackRoots.map((r) => path.dirname(r))]) {
+    const resolved = path.resolve(base, relParam);
+    const rel = path.relative(base, resolved);
+    if (!rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(resolved)) return resolved;
+  }
+  return null;
+}
+
+/** Wires controlledDirectoryManager for server.mjs and keeps cert-helper activeMediaRoot synced. */
+export function createServerControlledDirectory(pilotOptions, dataDir, { setActiveMediaRoot, broadcastCalibrationEvent }) {
+  if (!pilotOptions?.controlledDirectoryManager && !Array.isArray(pilotOptions?.authorizedRoots)) return null;
+  const syncRoot = (newRoot, meta) => {
+    if (newRoot) {
+      const res = setActiveMediaRoot(newRoot);
+      broadcastCalibrationEvent?.({ type: 'media_root_updated', root: res.root, videoCount: res.videoCount, selectionMode: meta?.selectionMode });
+    }
+    if (typeof pilotOptions.onActiveRootChanged === 'function') pilotOptions.onActiveRootChanged(newRoot, meta);
+  };
+  const manager = pilotOptions.controlledDirectoryManager || createControlledDirectoryManager({
+    storageDir: pilotOptions.storageDir || path.join(dataDir, 'pilot_watch_history'),
+    authorizedRoots: pilotOptions.authorizedRoots, initialActiveRoot: pilotOptions.initialActiveRoot || null,
+    admissionsByPath: pilotOptions.admissionsByPath || {}, failedByPath: pilotOptions.failedByPath || {},
+    onActiveRootChanged: syncRoot
+  });
+  if (manager.activeRoot) setActiveMediaRoot(manager.activeRoot);
+  return manager;
 }
