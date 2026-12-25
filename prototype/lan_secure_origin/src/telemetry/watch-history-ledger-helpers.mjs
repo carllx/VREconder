@@ -43,6 +43,40 @@ export const DEFAULT_MAX_SEEN_EVENT_IDS = 50_000;
 export const DEFAULT_MAX_EVENTS_PER_STREAM = 2_000;
 export const DEFAULT_MAX_STREAMS = 5_000;
 
+// TRIAL PARAMETERS — provisional heuristic for effective-play thresholding;
+// subject to calibration from real player telemetry, not frozen product constants.
+export const TRIAL_EFFECTIVE_THRESHOLD_PARAMS = Object.freeze({
+  shortDurationCutoffSeconds: 5,
+  shortDurationFraction: 0.80,
+  longDurationFraction: 0.25,
+  minThresholdMs: 5000,
+  maxThresholdMs: 30000,
+  unknownDurationThresholdMs: 30000
+});
+
+/**
+ * Computes the provisional (TRIAL PARAMETERS) effective-play threshold in ms
+ * for a media asset given its duration in seconds.
+ *
+ * - duration > 5s: clamp(floor(duration * 1000 * 0.25), 5000, 30000)
+ * - 0 < duration <= 5s: floor(duration * 1000 * 0.80)
+ * - unknown / invalid / <= 0 duration: 30000
+ *
+ * @param {number|null|undefined} durationSeconds
+ * @returns {number}
+ */
+export function computeTrialEffectiveThresholdMs(durationSeconds) {
+  const p = TRIAL_EFFECTIVE_THRESHOLD_PARAMS;
+  if (typeof durationSeconds !== 'number' || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+    return p.unknownDurationThresholdMs;
+  }
+  if (durationSeconds > p.shortDurationCutoffSeconds) {
+    const scaled = Math.floor(durationSeconds * 1000 * p.longDurationFraction);
+    return Math.min(p.maxThresholdMs, Math.max(p.minThresholdMs, scaled));
+  }
+  return Math.floor(durationSeconds * 1000 * p.shortDurationFraction);
+}
+
 export function isNonEmptyString(val) {
   return typeof val === 'string' && val.trim() !== '';
 }
@@ -89,6 +123,7 @@ export function createInitialDerivedState() {
     playCounted: false,
     hasConfirmZero: false,
     lastPlayedAt: null,
+    durationSeconds: null,
     isPaused: false,
     isSeeking: false,
     isStalled: false
@@ -192,17 +227,34 @@ export function validateEventShape(event) {
   };
 }
 
-export function resolveEventThresholdMs(event, stream, thresholdResolver, effectiveThresholdMs) {
+export function resolveEventThresholdMs(event, stream, thresholdResolver, effectiveThresholdMs, state = null) {
   if (!thresholdResolver) {
     return effectiveThresholdMs;
   }
-  const durationSeconds = (
+  const eventDuration = (
     typeof event.durationSeconds === 'number' &&
     Number.isFinite(event.durationSeconds) &&
     event.durationSeconds >= 0
   )
     ? event.durationSeconds
     : null;
+  const stateDuration = (
+    state &&
+    typeof state.durationSeconds === 'number' &&
+    Number.isFinite(state.durationSeconds) &&
+    state.durationSeconds > 0
+  )
+    ? state.durationSeconds
+    : null;
+  const streamDuration = (
+    stream &&
+    typeof stream.durationSeconds === 'number' &&
+    Number.isFinite(stream.durationSeconds) &&
+    stream.durationSeconds > 0
+  )
+    ? stream.durationSeconds
+    : null;
+  const durationSeconds = eventDuration !== null ? eventDuration : (stateDuration ?? streamDuration);
   const resolved = thresholdResolver(durationSeconds, {
     assetId: stream.assetId,
     sessionId: stream.sessionId,
@@ -215,6 +267,9 @@ export function resolveEventThresholdMs(event, stream, thresholdResolver, effect
 }
 
 export function applyEventToState(state, event, stream, maxTickMs, thresholdResolver, effectiveThresholdMs) {
+  if (typeof event.durationSeconds === 'number' && Number.isFinite(event.durationSeconds) && event.durationSeconds > 0) {
+    state.durationSeconds = event.durationSeconds;
+  }
   const { type } = event;
   if (type === WATCH_EVENT_TYPE.OPEN || type === WATCH_EVENT_TYPE.SELECT) {
     return 0;
@@ -260,7 +315,7 @@ export function applyEventToState(state, event, stream, maxTickMs, thresholdReso
     }
   }
 
-  const thresholdMs = resolveEventThresholdMs(event, stream, thresholdResolver, effectiveThresholdMs);
+  const thresholdMs = resolveEventThresholdMs(event, stream, thresholdResolver, effectiveThresholdMs, state);
   if (!state.playCounted && state.activeWatchMs >= thresholdMs) {
     state.playCounted = true;
   }

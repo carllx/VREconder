@@ -17,39 +17,15 @@ export const WATCH_EVENT_TYPE = Object.freeze({
   CLOSE: 'CLOSE'
 });
 
-// TRIAL PARAMETERS — provisional heuristic for effective-play thresholding;
-// subject to calibration from real player telemetry, not frozen product constants.
-export const TRIAL_EFFECTIVE_THRESHOLD_PARAMS = Object.freeze({
-  shortDurationCutoffSeconds: 5,
-  shortDurationFraction: 0.80,
-  longDurationFraction: 0.25,
-  minThresholdMs: 5000,
-  maxThresholdMs: 30000,
-  unknownDurationThresholdMs: 30000
-});
+import {
+  TRIAL_EFFECTIVE_THRESHOLD_PARAMS,
+  computeTrialEffectiveThresholdMs
+} from '../telemetry/watch-history-ledger-helpers.mjs';
 
-/**
- * Computes the provisional (TRIAL PARAMETERS) effective-play threshold in ms
- * for a media asset given its duration in seconds.
- *
- * - duration > 5s: clamp(floor(duration * 1000 * 0.25), 5000, 30000)
- * - 0 < duration <= 5s: floor(duration * 1000 * 0.80)
- * - unknown / invalid / <= 0 duration: 30000
- *
- * @param {number|null|undefined} durationSeconds
- * @returns {number}
- */
-export function computeTrialEffectiveThresholdMs(durationSeconds) {
-  const p = TRIAL_EFFECTIVE_THRESHOLD_PARAMS;
-  if (typeof durationSeconds !== 'number' || !Number.isFinite(durationSeconds) || durationSeconds <= 0) {
-    return p.unknownDurationThresholdMs;
-  }
-  if (durationSeconds > p.shortDurationCutoffSeconds) {
-    const scaled = Math.floor(durationSeconds * 1000 * p.longDurationFraction);
-    return Math.min(p.maxThresholdMs, Math.max(p.minThresholdMs, scaled));
-  }
-  return Math.floor(durationSeconds * 1000 * p.shortDurationFraction);
-}
+export {
+  TRIAL_EFFECTIVE_THRESHOLD_PARAMS,
+  computeTrialEffectiveThresholdMs
+};
 
 function generateId(prefix) {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {

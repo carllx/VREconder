@@ -2,6 +2,7 @@
 // PC Calibration Controller Application
 // Single Source of Truth (SSOT) Control Surface
 // ==========================================
+import { initPilotPanel } from './controller-pilot-panel.js';
 
 export let currentStage = 'A';
 export let currentVisualMode = 'grid_only';
@@ -562,6 +563,7 @@ initEventSource();
 loadVideoList();
 initTimelineScrubber(sendControl);
 initMediaRootController();
+initPilotPanel();
 applyStageLocks('A');
 
 setInterval(async () => {

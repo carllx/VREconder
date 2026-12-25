@@ -20,6 +20,8 @@ import {
   DEFAULT_MAX_SEEN_EVENT_IDS,
   DEFAULT_MAX_EVENTS_PER_STREAM,
   DEFAULT_MAX_STREAMS,
+  TRIAL_EFFECTIVE_THRESHOLD_PARAMS,
+  computeTrialEffectiveThresholdMs,
   isNonEmptyString,
   normalizePositiveInt,
   normalizeNonNegNumber,
@@ -41,7 +43,9 @@ export {
   DEFAULT_TEST_MAX_TICK_MS,
   DEFAULT_MAX_SEEN_EVENT_IDS,
   DEFAULT_MAX_EVENTS_PER_STREAM,
-  DEFAULT_MAX_STREAMS
+  DEFAULT_MAX_STREAMS,
+  TRIAL_EFFECTIVE_THRESHOLD_PARAMS,
+  computeTrialEffectiveThresholdMs
 };
 
 /**
@@ -56,13 +60,19 @@ export {
  * @param {number} [options.maxStreams] Bounded active stream map size
  */
 export function createWatchHistoryLedger(options = {}) {
+  const hasExplicitEffectiveThreshold =
+    typeof options.effectiveThresholdMs === 'number' &&
+    Number.isFinite(options.effectiveThresholdMs) &&
+    options.effectiveThresholdMs >= 0;
   const effectiveThresholdMs = normalizeNonNegNumber(
     options.effectiveThresholdMs,
     DEFAULT_TEST_EFFECTIVE_THRESHOLD_MS
   );
+  // TRIAL PARAMETERS — when neither thresholdResolver nor effectiveThresholdMs
+  // is explicitly provided, default to computeTrialEffectiveThresholdMs.
   const thresholdResolver = typeof options.thresholdResolver === 'function'
     ? options.thresholdResolver
-    : null;
+    : (hasExplicitEffectiveThreshold ? null : computeTrialEffectiveThresholdMs);
   const maxTickMs = normalizeNonNegNumber(
     options.maxTickMs,
     DEFAULT_TEST_MAX_TICK_MS
@@ -204,6 +214,7 @@ export function createWatchHistoryLedger(options = {}) {
     stream.playCounted = state.playCounted;
     stream.hasConfirmZero = state.hasConfirmZero;
     stream.lastPlayedAt = state.lastPlayedAt;
+    stream.durationSeconds = state.durationSeconds;
     stream.isPaused = state.isPaused;
     stream.isSeeking = state.isSeeking;
     stream.isStalled = state.isStalled;
@@ -400,6 +411,7 @@ export function createWatchHistoryLedger(options = {}) {
         activeWatchMs: stream.base.activeWatchMs,
         hasConfirmZero: stream.base.hasConfirmZero,
         lastPlayedAt: stream.base.lastPlayedAt,
+        durationSeconds: stream.base.durationSeconds ?? null,
         lastBlockedState: {
           isPaused: stream.base.isPaused,
           isSeeking: stream.base.isSeeking,
@@ -468,6 +480,13 @@ export function createWatchHistoryLedger(options = {}) {
           playCounted: Boolean(rawStream.playCounted),
           hasConfirmZero: Boolean(rawStream.hasConfirmZero),
           lastPlayedAt: rawStream.lastPlayedAt ?? null,
+          durationSeconds: (
+            typeof rawStream.durationSeconds === 'number' &&
+            Number.isFinite(rawStream.durationSeconds) &&
+            rawStream.durationSeconds > 0
+          )
+            ? rawStream.durationSeconds
+            : null,
           isPaused: Boolean(b.isPaused),
           isSeeking: Boolean(b.isSeeking),
           isStalled: Boolean(b.isStalled)

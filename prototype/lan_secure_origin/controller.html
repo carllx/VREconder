@@ -7,7 +7,7 @@
   <style>
     :root { --bg: #090d16; --card: #131b2e; --border: #243048; --text: #f8fafc; --muted: #94a3b8; }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 16px 16px 120px 16px; line-height: 1.4; }
+    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 16px 16px 210px 16px; line-height: 1.4; }
     .container { max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; }
     h1 { font-size: 1.15rem; font-weight: 700; color: #fff; display: flex; align-items: center; justify-content: space-between; }
@@ -327,6 +327,55 @@
         <tr><td>First-Frame Latency</td><td id="valMetaAt">--</td><td id="valTotalLat" style="color:#34d399;font-weight:bold;">--</td></tr>
         <tr><td>SHINECON Controller</td><td id="valControllerStatus" style="color:#38bdf8;font-weight:bold;">Standby</td><td id="valControllerEvent">--</td></tr>
       </table>
+    </div>
+
+    <!-- Smart Playback Pilot (Issue #34) -->
+    <div class="card" id="cardPilotPanel">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+        <div>
+          <div style="font-size:0.8rem; font-weight:700; color:var(--muted); text-transform:uppercase;">6. ⚡ Smart Playback Pilot (Issue #34)</div>
+          <div id="txtPilotPairingStatus" style="font-size:0.74rem; color:var(--muted); margin-top:2px;">Active Paired Sessions: 0</div>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <span class="badge badge-slate" id="badgePilotStatus">⚪ Pilot: OFF</span>
+          <button class="action-btn" id="btnTogglePilot" type="button">Enable Pilot</button>
+        </div>
+      </div>
+
+      <div id="pilotControlsBody" style="display:none; margin-top:10px; border-top:1px solid #243048; padding-top:10px;">
+        <div class="btn-row" style="margin-top:0; align-items:center;">
+          <button class="action-btn btn-recenter" id="btnCreatePairingCode" type="button">🔑 Generate Pairing Code</button>
+          <button class="action-btn btn-exit" id="btnRevokeSessions" type="button">🚫 Revoke All</button>
+          <span id="txtPairingCode" style="font-family:ui-monospace, monospace; font-size:0.82rem; color:#38bdf8; font-weight:700;"></span>
+        </div>
+        <div id="pilotPairingLinkRow" style="display:none; margin-top:6px; font-size:0.74rem; color:var(--muted);">
+          iPhone Pairing URL: <a id="lnkPhoneAccess" href="#" target="_blank" rel="noopener" style="color:#34d399; word-break:break-all;"></a>
+        </div>
+
+        <div class="control-grid" style="margin-top:10px; align-items:center;">
+          <div class="slider-row" style="margin-top:0;">
+            <span style="width:95px; font-weight:600;">Queue Mode:</span>
+            <select id="selPilotQueueMode" style="flex:1; background:#1e293b; color:#fff; border:1px solid #334155; padding:5px 8px; border-radius:4px; font-size:0.76rem;">
+              <option value="UNWATCHED_FIRST">UNWATCHED_FIRST</option>
+              <option value="BALANCED">BALANCED</option>
+              <option value="FAVORITES">FAVORITES</option>
+              <option value="LOW_FREQUENCY_FIRST">LOW_FREQUENCY_FIRST</option>
+              <option value="LONG_UNWATCHED_FIRST">LONG_UNWATCHED_FIRST</option>
+              <option value="DEFAULT">DEFAULT</option>
+            </select>
+          </div>
+          <div style="display:flex; justify-content:flex-end; align-items:center; gap:8px;">
+            <span id="txtPilotQueueStatus" style="font-size:0.72rem; color:#94a3b8;"></span>
+            <button class="action-btn btn-save" id="btnRefreshPilotQueue" type="button">🔄 Refresh Smart Queue</button>
+          </div>
+        </div>
+
+        <div id="txtWatchHistorySummary" style="margin-top:8px; font-size:0.74rem; font-family:ui-monospace, monospace; color:#cbd5e1; background:rgba(0,0,0,0.25); padding:6px 10px; border-radius:6px;">
+          PLAYED: 0 | CONFIRMED_ZERO: 0 | UNKNOWN: 0 | Total Watch: 0s
+        </div>
+      </div>
+
+      <div id="txtPilotError" style="display:none; margin-top:6px; font-size:0.74rem; color:#f87171;"></div>
     </div>
   </div>
 

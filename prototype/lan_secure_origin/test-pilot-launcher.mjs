@@ -1,0 +1,289 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import https from 'node:https';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_PILOT_HOST,
+  buildLanPreviewConfig,
+  getIsolatedPilotStatus,
+  runPilotPreflight,
+  startIsolatedPilot,
+  stopIsolatedPilot
+} from './pilot-launcher.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const LAUNCHER_PATH = path.join(__dirname, 'pilot-launcher.mjs');
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  try {
+    await fn();
+    console.log(`  [PASS] ${name}`);
+    passed++;
+  } catch (err) {
+    console.error(`  [FAIL] ${name}: ${err.stack || err.message}`);
+    failed++;
+  }
+}
+
+function makeTempPilotDir(label) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `vreconder-pilot-test-${label}-`));
+}
+
+function httpsGetJson(port, reqPath) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: reqPath,
+        rejectUnauthorized: false
+      },
+      (res) => {
+        let raw = '';
+        res.on('data', (chunk) => { raw += chunk; });
+        res.on('end', () => {
+          let json = null;
+          try { json = JSON.parse(raw); } catch {}
+          resolve({ status: res.statusCode, json, text: raw });
+        });
+      }
+    );
+    req.on('error', reject);
+  });
+}
+
+function runCliSync(args) {
+  const out = execFileSync(process.execPath, [LAUNCHER_PATH, ...args], {
+    encoding: 'utf8',
+    timeout: 30000
+  });
+  const match = out.match(/(\r?\n|^)\{[\s\S]*\}\s*$/);
+  if (!match) {
+    throw new Error(`Expected JSON output from CLI, got:\n${out}`);
+  }
+  return JSON.parse(match[0].trim());
+}
+
+async function waitForFile(filePath, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(filePath)) {
+      const text = fs.readFileSync(filePath, 'utf8').trim();
+      if (text.length > 0) {
+        try {
+          return JSON.parse(text);
+        } catch {}
+      }
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`Timed out waiting for ${filePath}`);
+}
+
+console.log('Running pilot-launcher.mjs tests...\n');
+
+await test('runPilotPreflight prepares isolated certs, synthetic MP4s, storageDir, and sanitized diagnostics', async () => {
+  const pilotDir = makeTempPilotDir('preflight');
+  try {
+    const preflight = await runPilotPreflight({
+      pilotDir,
+      httpPort: 0,
+      httpsPort: 0
+    });
+
+    assert.equal(preflight.ok, true, `Expected preflight ok, got errors: ${preflight.errors.join(', ')}`);
+    assert.equal(preflight.host, '127.0.0.1');
+    assert.equal(preflight.pilotEnabled, true);
+    assert.equal(preflight.checks.ports.ok, true);
+    assert.equal(preflight.checks.ffmpeg.ok, true);
+    assert.equal(preflight.checks.certs.ok, true);
+    assert.equal(preflight.checks.storage.ok, true);
+    assert.equal(preflight.checks.syntheticMedia.ok, true);
+
+    assert.ok(fs.existsSync(path.join(pilotDir, 'certs', 'ca.crt')));
+    assert.ok(fs.existsSync(path.join(pilotDir, 'certs', 'server.crt')));
+    assert.ok(fs.existsSync(path.join(pilotDir, 'certs', 'server.key')));
+
+    const alpha = path.join(pilotDir, 'media', 'synth_alpha.mp4');
+    const beta = path.join(pilotDir, 'media', 'synth_beta.mp4');
+    assert.ok(fs.existsSync(alpha) && fs.statSync(alpha).size > 0, 'synth_alpha.mp4 should exist and be non-empty');
+    assert.ok(fs.existsSync(beta) && fs.statSync(beta).size > 0, 'synth_beta.mp4 should exist and be non-empty');
+
+    assert.ok(fs.existsSync(preflight.diagnosticsFile));
+    const diag = JSON.parse(fs.readFileSync(preflight.diagnosticsFile, 'utf8'));
+    assert.equal(diag.host, '127.0.0.1');
+    assert.equal(diag.mode, 'pilot');
+    assert.equal(diag.pilotEnabled, true);
+    assert.equal(diag.checks.syntheticMedia.fixtures.length, 2);
+  } finally {
+    fs.rmSync(pilotDir, { recursive: true, force: true });
+  }
+});
+
+await test('port-conflict detection catches occupied 127.0.0.1 port', async () => {
+  const pilotDir = makeTempPilotDir('conflict');
+  const blocker = net.createServer();
+  try {
+    await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+    const occupiedPort = blocker.address().port;
+
+    const preflight = await runPilotPreflight({
+      pilotDir,
+      httpPort: occupiedPort,
+      httpsPort: 0
+    });
+
+    assert.equal(preflight.ok, false);
+    assert.equal(preflight.checks.ports.ok, false);
+    assert.equal(preflight.checks.ports.http.available, false);
+    assert.equal(preflight.checks.ports.http.port, occupiedPort);
+
+    await assert.rejects(
+      () => startIsolatedPilot({ pilotDir, httpPort: occupiedPort, httpsPort: 0 }),
+      /preflight failed/i
+    );
+  } finally {
+    await new Promise((resolve) => blocker.close(resolve));
+    fs.rmSync(pilotDir, { recursive: true, force: true });
+  }
+});
+
+await test('startIsolatedPilot starts on 127.0.0.1:0, serves /api/pilot/status, and stops cleanly', async () => {
+  const pilotDir = makeTempPilotDir('programmatic');
+  let started = null;
+  try {
+    started = await startIsolatedPilot({
+      pilotDir,
+      httpPort: 0,
+      httpsPort: 0
+    });
+
+    assert.equal(started.host, '127.0.0.1');
+    assert.ok(started.httpPort > 0);
+    assert.ok(started.httpsPort > 0);
+    assert.equal(started.pilotEnabled, true);
+    assert.ok(fs.existsSync(started.pidFile));
+
+    const status = await getIsolatedPilotStatus({ pilotDir });
+    assert.equal(status.running, true);
+    assert.equal(status.host, '127.0.0.1');
+    assert.equal(status.endpointReachable, true);
+    assert.deepEqual(status.pilotStatusEndpoint, { pilotEnabled: true });
+
+    const apiStatus = await httpsGetJson(started.httpsPort, '/api/pilot/status');
+    assert.equal(apiStatus.status, 200);
+    assert.deepEqual(apiStatus.json, { pilotEnabled: true });
+
+    const stopRes = await stopIsolatedPilot({ pilotDir });
+    started = null;
+    assert.equal(stopRes.stopped, true);
+    assert.equal(stopRes.portReleased, true);
+    assert.equal(fs.existsSync(path.join(pilotDir, 'pilot.pid.json')), false);
+
+    const afterStop = await getIsolatedPilotStatus({ pilotDir });
+    assert.equal(afterStop.running, false);
+  } finally {
+    if (started) await stopIsolatedPilot({ pilotDir }).catch(() => {});
+    fs.rmSync(pilotDir, { recursive: true, force: true });
+  }
+});
+
+await test('CLI --start, --status, and --stop manage external PID lifecycle and release ports', async () => {
+  const pilotDir = makeTempPilotDir('cli-lifecycle');
+  const child = spawn(
+    process.execPath,
+    [LAUNCHER_PATH, '--start', '--pilot-dir', pilotDir, '--http-port', '0', '--https-port', '0', '--json'],
+    { stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+
+  try {
+    const pidRecord = await waitForFile(path.join(pilotDir, 'pilot.pid.json'));
+    assert.equal(pidRecord.host, '127.0.0.1');
+    assert.equal(pidRecord.pid, child.pid);
+    assert.ok(pidRecord.httpsPort > 0);
+
+    const status = runCliSync(['--status', '--pilot-dir', pilotDir]);
+    assert.equal(status.running, true);
+    assert.equal(status.host, '127.0.0.1');
+    assert.equal(status.endpointReachable, true);
+    assert.deepEqual(status.pilotStatusEndpoint, { pilotEnabled: true });
+
+    const exitPromise = new Promise((resolve) => child.once('exit', (code) => resolve(code)));
+    const stopped = runCliSync(['--stop', '--pilot-dir', pilotDir]);
+    await exitPromise;
+
+    assert.equal(stopped.stopped, true);
+    assert.equal(stopped.portReleased, true);
+    assert.equal(fs.existsSync(path.join(pilotDir, 'pilot.pid.json')), false);
+  } finally {
+    if (!child.killed) {
+      try { child.kill('SIGTERM'); } catch {}
+    }
+    fs.rmSync(pilotDir, { recursive: true, force: true });
+  }
+});
+
+await test('--legacy fallback mode sets pilot.enabled = false', async () => {
+  const pilotDir = makeTempPilotDir('legacy');
+  let started = null;
+  try {
+    const cliDiag = runCliSync(['--prepare-only', '--legacy', '--pilot-dir', pilotDir, '--http-port', '0', '--https-port', '0']);
+    assert.equal(cliDiag.mode, 'legacy');
+    assert.equal(cliDiag.pilotEnabled, false);
+    assert.equal(cliDiag.host, '127.0.0.1');
+
+    started = await startIsolatedPilot({
+      pilotDir,
+      httpPort: 0,
+      httpsPort: 0,
+      legacy: true
+    });
+    assert.equal(started.legacy, true);
+    assert.equal(started.pilotEnabled, false);
+
+    const apiStatus = await httpsGetJson(started.httpsPort, '/api/pilot/status');
+    assert.equal(apiStatus.status, 200);
+    assert.deepEqual(apiStatus.json, { pilotEnabled: false });
+
+    await stopIsolatedPilot({ pilotDir });
+    started = null;
+  } finally {
+    if (started) await stopIsolatedPilot({ pilotDir }).catch(() => {});
+    fs.rmSync(pilotDir, { recursive: true, force: true });
+  }
+});
+
+await test('--lan-preview reports sanitized LAN config while keeping host === 127.0.0.1', async () => {
+  const pilotDir = makeTempPilotDir('lan-preview');
+  try {
+    const preview = buildLanPreviewConfig({ httpPort: 8080, httpsPort: 8443 });
+    assert.equal(preview.actualBoundHost, '127.0.0.1');
+    assert.equal(preview.wouldBindHost, '0.0.0.0');
+    assert.equal(preview.lanSocketsOpened, false);
+    assert.equal(DEFAULT_PILOT_HOST, '127.0.0.1');
+
+    const cliPreview = runCliSync(['--lan-preview', '--pilot-dir', pilotDir, '--http-port', '0', '--https-port', '0']);
+    assert.equal(cliPreview.actualBoundHost, '127.0.0.1');
+    assert.equal(cliPreview.wouldBindHost, '0.0.0.0');
+    assert.equal(cliPreview.lanSocketsOpened, false);
+    assert.equal(cliPreview.preflightOk, true);
+
+    const diag = JSON.parse(fs.readFileSync(cliPreview.diagnosticsFile, 'utf8'));
+    assert.equal(diag.host, '127.0.0.1');
+    assert.equal(diag.lanPreview.actualBoundHost, '127.0.0.1');
+  } finally {
+    fs.rmSync(pilotDir, { recursive: true, force: true });
+  }
+});
+
+console.log(`\nResults: ${passed} passed, ${failed} failed`);
+if (failed > 0) {
+  process.exit(1);
+}

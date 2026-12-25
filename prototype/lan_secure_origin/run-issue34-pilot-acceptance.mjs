@@ -23,7 +23,10 @@ const PILOT_SUITES = [
   { id: '#34-svc-e2e', file: 'prototype/lan_secure_origin/test-watch-history-service-e2e.mjs' },
   { id: 'pilot-srv', file: 'prototype/lan_secure_origin/test-server-pilot-integration.mjs' },
   { id: 'pilot-evt', file: 'prototype/lan_secure_origin/test-watch-event-collector.mjs' },
-  { id: 'pilot-queue', file: 'prototype/lan_secure_origin/test-pilot-queue-client.mjs' }
+  { id: 'pilot-queue', file: 'prototype/lan_secure_origin/test-pilot-queue-client.mjs' },
+  { id: 'pilot-https', file: 'prototype/lan_secure_origin/test-pilot-https-pairing.mjs' },
+  { id: 'pilot-thresh', file: 'prototype/lan_secure_origin/test-pilot-trial-threshold-e2e.mjs' },
+  { id: 'pilot-launch', file: 'prototype/lan_secure_origin/test-pilot-launcher.mjs' }
 ];
 
 const LINE_CHECK = {

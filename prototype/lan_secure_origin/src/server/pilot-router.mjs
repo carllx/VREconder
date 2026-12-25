@@ -1,14 +1,96 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { CAPABILITY } from './lan-authority-policy.mjs';
+import { CAPABILITY, isStrictLoopbackAddress } from './lan-authority-policy.mjs';
 import { createLanAuthService } from './lan-auth-middleware.mjs';
 import { normalizeServerVideoProfile } from './profile-router.mjs';
+import { getLocalIPs } from './cert-helper.mjs';
 import { createPersistentWatchHistoryStore } from '../telemetry/watch-history-persistence.mjs';
 import { createWatchHistoryServiceAdapter } from '../telemetry/watch-history-service-adapter.mjs';
 
 function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders });
   res.end(JSON.stringify(payload));
+}
+
+function renderPairingHtml() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>VREconder — Pair Device</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #090d16; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 24px 16px; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
+    .card { width: 100%; max-width: 400px; background: #131b2e; border: 1px solid #243048; border-radius: 12px; padding: 20px; }
+    h1 { font-size: 1.2rem; margin-bottom: 6px; }
+    p { font-size: 0.85rem; color: #94a3b8; margin-bottom: 16px; }
+    input { width: 100%; padding: 12px; background: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; font-size: 1.1rem; font-family: ui-monospace, monospace; letter-spacing: 0.12em; text-align: center; text-transform: uppercase; margin-bottom: 12px; }
+    input:focus { outline: none; border-color: #38bdf8; }
+    button { width: 100%; padding: 12px; background: #0284c7; color: #fff; border: none; border-radius: 8px; font-size: 1rem; font-weight: 700; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .status { margin-top: 12px; font-size: 0.85rem; text-align: center; min-height: 1.2em; }
+    .ok { color: #34d399; }
+    .err { color: #f87171; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>🔗 Pair This Device</h1>
+    <p>Enter the pairing code shown on your PC Calibration Controller.</p>
+    <form id="pairForm">
+      <input id="inpCode" type="text" placeholder="PAIRING CODE" autocomplete="one-time-code" autocapitalize="characters" minlength="4" maxlength="32" required>
+      <button id="btnPair" type="submit">Pair &amp; Open Player</button>
+    </form>
+    <div id="txtStatus" class="status"></div>
+  </div>
+  <script>
+    const form = document.getElementById('pairForm');
+    const inp = document.getElementById('inpCode');
+    const btn = document.getElementById('btnPair');
+    const st = document.getElementById('txtStatus');
+
+    async function submitCode(rawCode) {
+      const code = (rawCode || '').trim().toUpperCase();
+      if (!code) return;
+      btn.disabled = true;
+      st.className = 'status';
+      st.textContent = 'Pairing...';
+      try {
+        const res = await fetch('/api/pairing/exchange', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.paired) {
+          st.className = 'status ok';
+          st.textContent = '✅ Paired! Redirecting to player...';
+          window.location.replace('/');
+          return;
+        }
+        st.className = 'status err';
+        st.textContent = data.error || ('Pairing failed (' + res.status + ')');
+      } catch (err) {
+        st.className = 'status err';
+        st.textContent = err.message || 'Network error';
+      }
+      btn.disabled = false;
+    }
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      submitCode(inp.value);
+    });
+
+    const urlCode = new URLSearchParams(window.location.search).get('code');
+    if (urlCode && urlCode.trim()) {
+      inp.value = urlCode.trim().toUpperCase();
+      submitCode(inp.value);
+    }
+  </script>
+</body>
+</html>`;
 }
 
 function readJsonBody(req) {
@@ -87,36 +169,44 @@ function resolveRouteCapability(pathname, method) {
  * @returns {object}
  */
 export function createPilotRouter(options = {}) {
-  const pilotEnabled = Boolean(options.enabled);
+  let pilotEnabled = Boolean(options.enabled);
   const enableTestHeaders = Boolean(options.enableTestHeaders);
   const forcedTestTransport = (options.testTransport === 'https' && !enableTestHeaders) ? 'https' : null;
 
   let authService = null;
   let historyStore = null;
   let adapter = null;
+  const trackedSessions = new Map();
+
+  function ensurePilotInitialized() {
+    if (!authService) {
+      authService = options.authService || createLanAuthService({
+        secureCookie: options.secureCookie ?? true,
+        ...(options.authOptions || {})
+      });
+    }
+    if (!historyStore) {
+      const storageDir = options.storageDir || path.join(options.baseDir || process.cwd(), 'pilot_watch_history');
+      historyStore = options.historyStore || createPersistentWatchHistoryStore({
+        storageDir,
+        ledgerOptions: options.ledgerOptions
+      });
+    }
+    if (!adapter) {
+      const stashSnapshotProvider = options.stashSnapshotProvider
+        || (() => ({ data: { findScenes: { count: 0, scenes: [] } } }));
+      adapter = createWatchHistoryServiceAdapter({
+        authService,
+        historyStore,
+        stashSnapshotProvider,
+        rootAvailability: options.rootAvailability || {},
+        instanceId: options.instanceId || 'vreconder-pilot'
+      });
+    }
+  }
 
   if (pilotEnabled) {
-    authService = options.authService || createLanAuthService({
-      secureCookie: options.secureCookie ?? true,
-      ...(options.authOptions || {})
-    });
-
-    const storageDir = options.storageDir || path.join(options.baseDir || process.cwd(), 'pilot_watch_history');
-    historyStore = options.historyStore || createPersistentWatchHistoryStore({
-      storageDir,
-      ledgerOptions: options.ledgerOptions
-    });
-
-    const stashSnapshotProvider = options.stashSnapshotProvider
-      || (() => ({ data: { findScenes: { count: 0, scenes: [] } } }));
-
-    adapter = createWatchHistoryServiceAdapter({
-      authService,
-      historyStore,
-      stashSnapshotProvider,
-      rootAvailability: options.rootAvailability || {},
-      instanceId: options.instanceId || 'vreconder-pilot'
-    });
+    ensurePilotInitialized();
   }
 
   function buildRequestContext(req, isHttps) {
@@ -204,9 +294,110 @@ export function createPilotRouter(options = {}) {
     }
   }
 
+  function buildWatchSummary() {
+    const historyMap = historyStore ? historyStore.toVerifiedHistoryMap() : {};
+    const items = [];
+    let playedCount = 0;
+    let confirmedZeroCount = 0;
+    let unknownCount = 0;
+    let totalWatchSeconds = 0;
+
+    for (const [assetId, entry] of Object.entries(historyMap)) {
+      const status = entry.historyStatus || 'UNKNOWN';
+      if (status === 'PLAYED') playedCount += 1;
+      else if (status === 'CONFIRMED_ZERO') confirmedZeroCount += 1;
+      else unknownCount += 1;
+
+      const sec = Number(entry.totalWatchSeconds) || 0;
+      totalWatchSeconds += sec;
+      items.push({
+        assetId,
+        historyStatus: status,
+        effectivePlayCount: entry.effectivePlayCount || 0,
+        totalWatchSeconds: sec,
+        lastPlayedAt: entry.lastPlayedAt ?? null
+      });
+    }
+
+    return {
+      totalAssets: items.length,
+      playedCount,
+      confirmedZeroCount,
+      unknownCount,
+      totalWatchSeconds: Math.round(totalWatchSeconds * 10) / 10,
+      items
+    };
+  }
+
+  function countActiveSessions() {
+    if (typeof authService?.getActiveSessionsCount === 'function') {
+      return authService.getActiveSessionsCount();
+    }
+    const now = Date.now();
+    for (const [sid, expiresAt] of trackedSessions.entries()) {
+      if (typeof expiresAt === 'number' && expiresAt <= now) {
+        trackedSessions.delete(sid);
+      }
+    }
+    return trackedSessions.size;
+  }
+
+  function resolvePairingUrl(req, isHttps) {
+    const localIps = getLocalIPs();
+    const primaryIp = localIps.find((ip) => ip.startsWith('192.168.')) || localIps[0] || '127.0.0.1';
+    let httpsPort = options.httpsPort || 8443;
+    if (!options.httpsPort && isHttps && typeof req.headers?.host === 'string') {
+      const portMatch = req.headers.host.match(/:(\d+)$/);
+      if (portMatch) httpsPort = Number.parseInt(portMatch[1], 10);
+    }
+    return `https://${primaryIp}:${httpsPort}/pair`;
+  }
+
   async function handlePilotRoutes(req, res, pathname, urlObj, isHttps, baseDir) {
     if (pathname === '/api/pilot/status' && req.method === 'GET') {
       sendJson(res, 200, { pilotEnabled });
+      return true;
+    }
+
+    const { reqView, reqCtx, transport } = buildRequestContext(req, isHttps);
+
+    if (pathname === '/api/pilot/toggle' && req.method === 'POST') {
+      if (!isStrictLoopbackAddress(reqCtx.remoteAddress)) {
+        sendJson(res, 403, { error: 'PC_LOOPBACK_ONLY' });
+        return true;
+      }
+      try {
+        const body = await readJsonBody(req);
+        if (typeof body.enabled !== 'boolean') {
+          sendJson(res, 400, { error: 'INVALID_BODY: enabled boolean required' });
+          return true;
+        }
+        if (body.enabled) {
+          ensurePilotInitialized();
+        }
+        pilotEnabled = body.enabled;
+        sendJson(res, 200, { pilotEnabled });
+      } catch (err) {
+        sendJson(res, 400, { error: err.message });
+      }
+      return true;
+    }
+
+    if (pathname === '/api/pilot/summary' && req.method === 'GET') {
+      if (!pilotEnabled) {
+        sendJson(res, 200, { pilotEnabled: false });
+        return true;
+      }
+      if (!isStrictLoopbackAddress(reqCtx.remoteAddress)) {
+        sendJson(res, 403, { error: 'PC_LOOPBACK_ONLY' });
+        return true;
+      }
+      sendJson(res, 200, {
+        pilotEnabled: true,
+        activeSessionsCount: countActiveSessions(),
+        watchSummary: buildWatchSummary(),
+        pairingUrl: resolvePairingUrl(req, isHttps)
+      });
       return true;
     }
 
@@ -214,9 +405,21 @@ export function createPilotRouter(options = {}) {
       return false;
     }
 
-    const { reqView, reqCtx, transport } = buildRequestContext(req, isHttps);
-
     try {
+      if (pathname === '/pair' && req.method === 'GET') {
+        const auth = authService.authorizeRequest(reqView, {
+          capability: CAPABILITY.PAIRING_EXCHANGE,
+          transport
+        });
+        if (!auth.allowed) {
+          sendJson(res, auth.statusCode, { error: auth.reason });
+          return true;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(renderPairingHtml());
+        return true;
+      }
+
       if (pathname === '/api/pairing/create' && req.method === 'POST') {
         const result = authService.createPairingCode(reqCtx);
         if (result.allowed) {
@@ -231,6 +434,7 @@ export function createPilotRouter(options = {}) {
         const body = await readJsonBody(req);
         const result = authService.exchangePairingCode(reqCtx, body.code);
         if (result.allowed) {
+          trackedSessions.set(result.sessionId, result.expiresAt);
           sendJson(
             res,
             200,
@@ -250,6 +454,8 @@ export function createPilotRouter(options = {}) {
           all: Boolean(body.all)
         });
         if (result.allowed) {
+          if (body.all) trackedSessions.clear();
+          else if (body.sessionId) trackedSessions.delete(body.sessionId);
           sendJson(res, 200, { revoked: true, revokedCount: result.revokedCount });
         } else {
           sendJson(res, result.statusCode, { error: result.reason });
@@ -307,10 +513,10 @@ export function createPilotRouter(options = {}) {
   }
 
   return {
-    pilotEnabled,
-    authService,
-    historyStore,
-    adapter,
+    get pilotEnabled() { return pilotEnabled; },
+    get authService() { return authService; },
+    get historyStore() { return historyStore; },
+    get adapter() { return adapter; },
     handlePilotRoutes,
     authorizeLegacyRoute,
     close
