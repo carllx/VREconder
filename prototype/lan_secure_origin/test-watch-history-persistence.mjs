@@ -300,6 +300,174 @@ runTest('7. Snapshot compaction + subsequent WAL appends + restart consistency',
   });
 });
 
+runTest('8. WAL write failure leaves live memory untouched; retry with same eventId succeeds and survives restart', () => {
+  withTempDir(dir => {
+    let failWrites = true;
+    const faultFsOps = {
+      ...fs,
+      writeSync(fd, ...args) {
+        if (failWrites) {
+          const err = new Error('Simulated disk write failure');
+          err.code = 'EIO';
+          throw err;
+        }
+        return fs.writeSync(fd, ...args);
+      }
+    };
+
+    const store1 = createPersistentWatchHistoryStore({
+      storageDir: dir,
+      ledgerOptions: { effectiveThresholdMs: 500, maxTickMs: 10000 },
+      fsOps: faultFsOps
+    });
+
+    const evt = {
+      eventId: 'wal-fail-1',
+      assetId: 'asset-wal-fail',
+      sessionId: 's1',
+      generation: 1,
+      seq: 1,
+      type: WATCH_EVENT_TYPE.WATCH_TICK,
+      activeDeltaMs: 1000,
+      timestamp: 1000
+    };
+
+    assert.throws(() => store1.recordEvent(evt), err => err.code === 'EIO');
+    assert.equal(store1.hasProcessedEvent('wal-fail-1'), false);
+    assert.equal(store1.getAssetHistory('asset-wal-fail').totalWatchMs, 0);
+    assert.equal(store1.getStats().committedEventsCount, 0);
+    assert.equal(store1.getStats().processedEvents, 0);
+
+    // Restore write capability and retry the exact same eventId
+    failWrites = false;
+    const retryRes = store1.recordEvent(evt);
+    assert.equal(retryRes.accepted, true);
+    assert.equal(retryRes.deduplicated, false);
+    assert.equal(store1.getAssetHistory('asset-wal-fail').totalWatchMs, 1000);
+    assert.equal(store1.getStats().committedEventsCount, 1);
+
+    const store2 = createPersistentWatchHistoryStore({
+      storageDir: dir,
+      ledgerOptions: { effectiveThresholdMs: 500, maxTickMs: 10000 }
+    });
+    assert.equal(store2.getAssetHistory('asset-wal-fail').totalWatchMs, 1000);
+    assert.equal(store2.getAssetHistory('asset-wal-fail').effectivePlayCount, 1);
+    assert.deepEqual(store2.getAllAssetHistories(), store1.getAllAssetHistories());
+  });
+});
+
+runTest('9. External mutation of event & nested fields after recordEvent does not corrupt compact() or restart', () => {
+  withTempDir(dir => {
+    const store1 = createPersistentWatchHistoryStore({
+      storageDir: dir,
+      ledgerOptions: { effectiveThresholdMs: 500, maxTickMs: 10000 }
+    });
+
+    const evt = {
+      eventId: 'mut-1',
+      assetId: 'asset-mut',
+      sessionId: 's1',
+      generation: 1,
+      seq: 1,
+      type: WATCH_EVENT_TYPE.WATCH_TICK,
+      activeDeltaMs: 1000,
+      timestamp: 2000,
+      meta: { source: 'browser', tags: ['initial'] }
+    };
+
+    const res = store1.recordEvent(evt);
+    assert.equal(res.accepted, true);
+
+    // Mutate top-level and nested fields immediately after commit
+    evt.activeDeltaMs = 0;
+    evt.meta.source = 'mutated';
+    evt.meta.tags.push('mutated');
+
+    assert.equal(store1.getAssetHistory('asset-mut').totalWatchMs, 1000);
+    store1.compact();
+
+    const snapshotJson = JSON.parse(fs.readFileSync(store1.getPaths().snapshotPath, 'utf8'));
+    assert.equal(snapshotJson.replayedEvents[0].activeDeltaMs, 1000);
+    assert.deepEqual(snapshotJson.replayedEvents[0].meta, { source: 'browser', tags: ['initial'] });
+
+    const store2 = createPersistentWatchHistoryStore({
+      storageDir: dir,
+      ledgerOptions: { effectiveThresholdMs: 500, maxTickMs: 10000 }
+    });
+    assert.equal(store2.getAssetHistory('asset-mut').totalWatchMs, 1000);
+    assert.equal(store2.getAssetHistory('asset-mut').effectivePlayCount, 1);
+  });
+});
+
+runTest('10. Batch recordEvents protects against external mutation and partial WAL write failure', () => {
+  withTempDir(dir => {
+    let writeCount = 0;
+    let failOnWriteNumber = 2;
+    const faultFsOps = {
+      ...fs,
+      writeSync(fd, ...args) {
+        writeCount += 1;
+        if (failOnWriteNumber !== null && writeCount === failOnWriteNumber) {
+          const err = new Error('Simulated partial batch failure');
+          err.code = 'ENOSPC';
+          throw err;
+        }
+        return fs.writeSync(fd, ...args);
+      }
+    };
+
+    const store1 = createPersistentWatchHistoryStore({
+      storageDir: dir,
+      ledgerOptions: { effectiveThresholdMs: 1500, maxTickMs: 10000 },
+      fsOps: faultFsOps
+    });
+
+    const batch = [
+      {
+        eventId: 'batch-1', assetId: 'asset-batch', sessionId: 's1', generation: 1, seq: 1,
+        type: WATCH_EVENT_TYPE.WATCH_TICK, activeDeltaMs: 1000, timestamp: 1000,
+        meta: { nested: 'ok' }
+      },
+      {
+        eventId: 'batch-2', assetId: 'asset-batch', sessionId: 's1', generation: 1, seq: 2,
+        type: WATCH_EVENT_TYPE.WATCH_TICK, activeDeltaMs: 1000, timestamp: 2000
+      },
+      {
+        eventId: 'batch-3', assetId: 'asset-batch', sessionId: 's1', generation: 1, seq: 3,
+        type: WATCH_EVENT_TYPE.WATCH_TICK, activeDeltaMs: 500, timestamp: 3000
+      }
+    ];
+
+    assert.throws(() => store1.recordEvents(batch), err => err.code === 'ENOSPC');
+
+    // Mutate batch objects after partial failure
+    batch[0].activeDeltaMs = 0;
+    batch[0].meta.nested = 'corrupted';
+
+    // Only batch-1 was written to WAL and committed to memory
+    assert.equal(store1.hasProcessedEvent('batch-1'), true);
+    assert.equal(store1.hasProcessedEvent('batch-2'), false);
+    assert.equal(store1.hasProcessedEvent('batch-3'), false);
+    assert.equal(store1.getAssetHistory('asset-batch').totalWatchMs, 1000);
+    assert.equal(store1.getStats().committedEventsCount, 1);
+
+    // Retry remaining events after clearing fault
+    failOnWriteNumber = null;
+    const retryRes = store1.recordEvents(batch.slice(1));
+    assert.equal(retryRes[0].accepted, true);
+    assert.equal(retryRes[1].accepted, true);
+    assert.equal(store1.getAssetHistory('asset-batch').totalWatchMs, 2500);
+
+    store1.compact();
+    const store2 = createPersistentWatchHistoryStore({
+      storageDir: dir,
+      ledgerOptions: { effectiveThresholdMs: 1500, maxTickMs: 10000 }
+    });
+    assert.equal(store2.getAssetHistory('asset-batch').totalWatchMs, 2500);
+    assert.equal(store2.getAssetHistory('asset-batch').effectivePlayCount, 1);
+  });
+});
+
 console.log('\n' + '-'.repeat(60));
 console.log(`WATCH HISTORY PERSISTENCE TEST SUITE: ${passed} passed, ${failed} failed`);
 if (failed > 0) {

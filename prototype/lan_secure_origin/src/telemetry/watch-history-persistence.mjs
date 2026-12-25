@@ -33,37 +33,63 @@ export class WatchHistoryPersistenceError extends Error {
   }
 }
 
-function appendLineSync(filePath, line) {
-  const fd = fs.openSync(filePath, 'a');
+function deepCloneAndFreeze(value, seen = new WeakMap()) {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (seen.has(value)) {
+    return seen.get(value);
+  }
+  if (value instanceof Date) {
+    return Object.freeze(new Date(value.getTime()));
+  }
+  if (Array.isArray(value)) {
+    const copy = [];
+    seen.set(value, copy);
+    for (let i = 0; i < value.length; i += 1) {
+      copy.push(deepCloneAndFreeze(value[i], seen));
+    }
+    return Object.freeze(copy);
+  }
+  const copy = {};
+  seen.set(value, copy);
+  for (const key of Object.keys(value)) {
+    copy[key] = deepCloneAndFreeze(value[key], seen);
+  }
+  return Object.freeze(copy);
+}
+
+function appendLineSync(fsOps, filePath, line) {
+  const fd = fsOps.openSync(filePath, 'a');
   try {
-    fs.writeSync(fd, line, null, 'utf8');
-    fs.fsyncSync(fd);
+    fsOps.writeSync(fd, line, null, 'utf8');
+    fsOps.fsyncSync(fd);
   } finally {
-    fs.closeSync(fd);
+    fsOps.closeSync(fd);
   }
 }
 
-function truncateFileSync(filePath, content = '') {
-  const fd = fs.openSync(filePath, 'w');
+function truncateFileSync(fsOps, filePath, content = '') {
+  const fd = fsOps.openSync(filePath, 'w');
   try {
     if (content.length > 0) {
-      fs.writeSync(fd, content, null, 'utf8');
+      fsOps.writeSync(fd, content, null, 'utf8');
     }
-    fs.fsyncSync(fd);
+    fsOps.fsyncSync(fd);
   } finally {
-    fs.closeSync(fd);
+    fsOps.closeSync(fd);
   }
 }
 
-function writeFileAtomicSync(tmpPath, targetPath, content) {
-  const fd = fs.openSync(tmpPath, 'w');
+function writeFileAtomicSync(fsOps, tmpPath, targetPath, content) {
+  const fd = fsOps.openSync(tmpPath, 'w');
   try {
-    fs.writeSync(fd, content, null, 'utf8');
-    fs.fsyncSync(fd);
+    fsOps.writeSync(fd, content, null, 'utf8');
+    fsOps.fsyncSync(fd);
   } finally {
-    fs.closeSync(fd);
+    fsOps.closeSync(fd);
   }
-  fs.renameSync(tmpPath, targetPath);
+  fsOps.renameSync(tmpPath, targetPath);
 }
 
 function createInitialDiagnostics() {
@@ -120,6 +146,7 @@ function parseJournalLine(line) {
  * @param {string} config.storageDir Mandatory directory for WAL and snapshot files
  * @param {Object} [config.ledgerOptions] Options forwarded to `ledgerFactory`
  * @param {Function} [config.ledgerFactory] Factory defaulting to `createWatchHistoryLedger`
+ * @param {Object} [config.fsOps] Optional filesystem implementation defaulting to `node:fs`
  */
 export function createPersistentWatchHistoryStore(config = {}) {
   const storageDir = typeof config?.storageDir === 'string' ? config.storageDir.trim() : '';
@@ -134,26 +161,45 @@ export function createPersistentWatchHistoryStore(config = {}) {
   const ledgerFactory = typeof config.ledgerFactory === 'function'
     ? config.ledgerFactory
     : createWatchHistoryLedger;
+  const fsOps = {
+    ...fs,
+    ...(config.fsOps && typeof config.fsOps === 'object' ? config.fsOps : {})
+  };
 
   const resolvedDir = path.resolve(storageDir);
   const journalPath = path.join(resolvedDir, 'ledger.journal.ndjson');
   const snapshotPath = path.join(resolvedDir, 'ledger.snapshot.json');
   const snapshotTmpPath = path.join(resolvedDir, 'ledger.snapshot.tmp');
 
-  fs.mkdirSync(resolvedDir, { recursive: true });
+  fsOps.mkdirSync(resolvedDir, { recursive: true });
 
   let ledger = ledgerFactory(ledgerOptions);
+  let stagingLedger = null;
+  let stagingDirty = true;
   let committedEvents = [];
   let snapshotSeq = 0;
   let lastJournalSeq = 0;
   let recoveryDiagnostics = createInitialDiagnostics();
 
+  function ensureStagingLedger() {
+    if (!stagingDirty && stagingLedger) {
+      return stagingLedger;
+    }
+    const nextStaging = ledgerFactory(ledgerOptions);
+    for (const ev of committedEvents) {
+      nextStaging.recordEvent(ev);
+    }
+    stagingLedger = nextStaging;
+    stagingDirty = false;
+    return stagingLedger;
+  }
+
   function replaySnapshot(targetLedger, diagnostics) {
-    if (!fs.existsSync(snapshotPath)) {
+    if (!fsOps.existsSync(snapshotPath)) {
       return;
     }
 
-    const raw = fs.readFileSync(snapshotPath, 'utf8');
+    const raw = fsOps.readFileSync(snapshotPath, 'utf8');
     let parsed;
     try {
       parsed = JSON.parse(raw);
@@ -167,7 +213,8 @@ export function createPersistentWatchHistoryStore(config = {}) {
 
     validateSnapshotObject(parsed, snapshotPath);
 
-    for (const ev of parsed.replayedEvents) {
+    for (const rawEv of parsed.replayedEvents) {
+      const ev = deepCloneAndFreeze(rawEv);
       const res = targetLedger.recordEvent(ev);
       if (res.accepted && !res.deduplicated) {
         committedEvents.push(ev);
@@ -182,11 +229,11 @@ export function createPersistentWatchHistoryStore(config = {}) {
   }
 
   function replayJournal(targetLedger, diagnostics) {
-    if (!fs.existsSync(journalPath)) {
+    if (!fsOps.existsSync(journalPath)) {
       return;
     }
 
-    const rawJournal = fs.readFileSync(journalPath, 'utf8');
+    const rawJournal = fsOps.readFileSync(journalPath, 'utf8');
     if (rawJournal.length === 0) {
       return;
     }
@@ -214,7 +261,7 @@ export function createPersistentWatchHistoryStore(config = {}) {
         }
 
         const repairedContent = validLines.length > 0 ? `${validLines.join('\n')}\n` : '';
-        truncateFileSync(journalPath, repairedContent);
+        truncateFileSync(fsOps, journalPath, repairedContent);
         diagnostics.recoveredTruncatedTail = true;
         diagnostics.truncatedTailLineNumber = lineNumber;
         diagnostics.truncatedTailBytes = Buffer.byteLength(line, 'utf8');
@@ -225,9 +272,10 @@ export function createPersistentWatchHistoryStore(config = {}) {
       diagnostics.journalLinesRead += 1;
 
       const { record } = parsedResult;
-      const res = targetLedger.recordEvent(record.event);
+      const ev = deepCloneAndFreeze(record.event);
+      const res = targetLedger.recordEvent(ev);
       if (res.accepted && !res.deduplicated) {
-        committedEvents.push(record.event);
+        committedEvents.push(ev);
         diagnostics.journalEventsReplayed += 1;
       } else if (res.deduplicated) {
         diagnostics.journalDuplicatesSkipped += 1;
@@ -241,12 +289,12 @@ export function createPersistentWatchHistoryStore(config = {}) {
     }
 
     if (!diagnostics.recoveredTruncatedTail && validLines.length > 0 && !hadTrailingNewline) {
-      appendLineSync(journalPath, '\n');
+      appendLineSync(fsOps, journalPath, '\n');
     }
   }
 
   function load() {
-    fs.mkdirSync(resolvedDir, { recursive: true });
+    fsOps.mkdirSync(resolvedDir, { recursive: true });
     const nextLedger = ledgerFactory(ledgerOptions);
     const nextDiagnostics = createInitialDiagnostics();
 
@@ -258,27 +306,47 @@ export function createPersistentWatchHistoryStore(config = {}) {
     replayJournal(nextLedger, nextDiagnostics);
 
     ledger = nextLedger;
+    stagingLedger = null;
+    stagingDirty = true;
     recoveryDiagnostics = nextDiagnostics;
     return { ...recoveryDiagnostics };
   }
 
-  function recordEvent(event) {
-    const res = ledger.recordEvent(event);
-    if (res.accepted && !res.deduplicated) {
-      const nextSeq = lastJournalSeq + 1;
-      const entryLine = `${JSON.stringify({ journalSeq: nextSeq, event })}\n`;
-      appendLineSync(journalPath, entryLine);
-      lastJournalSeq = nextSeq;
-      committedEvents.push(event);
+  function commitFrozenEvent(event) {
+    // Pre-validate on isolated staging ledger so live memory stays untouched if WAL write fails.
+    const staging = ensureStagingLedger();
+    const dryRes = staging.recordEvent(event);
+
+    if (!dryRes.accepted || dryRes.deduplicated) {
+      return ledger.recordEvent(event);
     }
+
+    const nextSeq = lastJournalSeq + 1;
+    const entryLine = `${JSON.stringify({ journalSeq: nextSeq, event })}\n`;
+    try {
+      appendLineSync(fsOps, journalPath, entryLine);
+    } catch (err) {
+      stagingDirty = true;
+      throw err;
+    }
+
+    const res = ledger.recordEvent(event);
+    lastJournalSeq = nextSeq;
+    committedEvents.push(event);
     return res;
+  }
+
+  function recordEvent(rawEvent) {
+    const event = deepCloneAndFreeze(rawEvent);
+    return commitFrozenEvent(event);
   }
 
   function recordEvents(events) {
     if (!Array.isArray(events)) {
       throw new TypeError('events must be an array');
     }
-    return events.map(ev => recordEvent(ev));
+    const frozenEvents = events.map(ev => deepCloneAndFreeze(ev));
+    return frozenEvents.map(ev => commitFrozenEvent(ev));
   }
 
   function compact() {
@@ -290,8 +358,8 @@ export function createPersistentWatchHistoryStore(config = {}) {
       replayedEvents: committedEvents
     };
 
-    writeFileAtomicSync(snapshotTmpPath, snapshotPath, JSON.stringify(payload, null, 2));
-    truncateFileSync(journalPath, '');
+    writeFileAtomicSync(fsOps, snapshotTmpPath, snapshotPath, JSON.stringify(payload, null, 2));
+    truncateFileSync(fsOps, journalPath, '');
     snapshotSeq = lastJournalSeq;
 
     return {
