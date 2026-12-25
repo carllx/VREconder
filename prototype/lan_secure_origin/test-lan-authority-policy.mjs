@@ -272,7 +272,7 @@ test('sanitizeForClientExposure strips Stash credentials/URLs without mutating i
     stashApiKey: 'super-secret-stash-key',
     nested: {
       stashConfig: { endpoint: 'http://127.0.0.1:9999', apiKey: 'abc' },
-      playbackUrl: 'https://192.168.1.10:8443/video?id=v1',
+      playbackUrl: '/video?id=v1',
       leakedCredUrl: 'https://admin:hunter2@stash.local/graphql',
       secret: 'do-not-leak'
     }
@@ -291,7 +291,7 @@ test('sanitizeForClientExposure strips Stash credentials/URLs without mutating i
   assert.equal(sanitized.nested.stashConfig, undefined);
   assert.equal(sanitized.nested.secret, undefined);
   assert.equal(sanitized.nested.leakedCredUrl, '[REDACTED_URL]');
-  assert.equal(sanitized.nested.playbackUrl, 'https://192.168.1.10:8443/video?id=v1');
+  assert.equal(sanitized.nested.playbackUrl, '/video?id=v1');
   assert.deepEqual(sanitized.catalog, [{ id: 'v1', title: 'Clip 1' }]);
 
   // Input must remain unmutated
@@ -304,6 +304,132 @@ test('sanitizeForClientExposure strips Stash credentials/URLs without mutating i
   // Loopback admin is permitted to see local Stash config
   const loopbackCheck = checkResponseExposurePolicy(raw, ACTOR_ROLE.PC_LOOPBACK_ADMIN);
   assert.equal(loopbackCheck.allowed, true);
+});
+
+// 7. Generic-key internal URLs, host paths, nested arrays, and player field preservation
+test('sanitizeForClientExposure & checkResponseExposurePolicy block internal URLs under generic keys', () => {
+  const genericEndpoint = { endpoint: 'http://localhost:9999/graphql' };
+  const endpointCheck = checkResponseExposurePolicy(genericEndpoint, ACTOR_ROLE.PAIRED_DEVICE);
+  assert.equal(endpointCheck.allowed, false);
+  assert.deepEqual(endpointCheck.violations, ['endpoint:internal_service_url']);
+  assert.deepEqual(sanitizeForClientExposure(genericEndpoint), { endpoint: '[REDACTED_URL]' });
+
+  const internalUrls = {
+    url: 'https://127.0.0.1:9999/api',
+    upstream: 'ws://[::1]:8080/ws',
+    target: 'wss://0.0.0.0:8443/stream',
+    host: 'http://10.0.0.42:9999',
+    source: 'https://172.16.5.4:8443/graphql',
+    rfc1918End: 'http://172.31.255.1/admin',
+    lanIp: 'https://192.168.1.10:8443/video?id=v1',
+    mdns: 'http://stash.local:9999/graphql',
+    items: [{ endpoint: 'http://localhost:9999/graphql' }]
+  };
+
+  const checkUrls = checkResponseExposurePolicy(internalUrls, ACTOR_ROLE.UNPAIRED_DEVICE);
+  assert.equal(checkUrls.allowed, false);
+  assert.ok(checkUrls.violations.includes('url:internal_service_url'));
+  assert.ok(checkUrls.violations.includes('upstream:internal_service_url'));
+  assert.ok(checkUrls.violations.includes('target:internal_service_url'));
+  assert.ok(checkUrls.violations.includes('host:internal_service_url'));
+  assert.ok(checkUrls.violations.includes('source:internal_service_url'));
+  assert.ok(checkUrls.violations.includes('rfc1918End:internal_service_url'));
+  assert.ok(checkUrls.violations.includes('lanIp:internal_service_url'));
+  assert.ok(checkUrls.violations.includes('mdns:internal_service_url'));
+  assert.ok(checkUrls.violations.includes('items[0].endpoint:internal_service_url'));
+
+  const sanitizedUrls = sanitizeForClientExposure(internalUrls);
+  for (const k of ['url', 'upstream', 'target', 'host', 'source', 'rfc1918End', 'lanIp', 'mdns']) {
+    assert.equal(sanitizedUrls[k], '[REDACTED_URL]', `Expected ${k} redacted`);
+  }
+  assert.equal(sanitizedUrls.items[0].endpoint, '[REDACTED_URL]');
+  assert.equal(checkResponseExposurePolicy(sanitizedUrls, ACTOR_ROLE.PAIRED_DEVICE).allowed, true);
+});
+
+test('Host filesystem paths and sensitive config keys are redacted/stripped while player fields are preserved', () => {
+  const payload = {
+    path: 'C:\\Users\\carll\\Videos\\clip.mp4',
+    source: 'G:/Media/VR/clip.mp4',
+    uncPath: '\\\\fileserver\\media\\clip.mp4',
+    posixUsers: '/Users/alice/stash/config.yml',
+    posixHome: '/home/bob/.stash',
+    posixVar: '/var/lib/vreconder/db.sqlite',
+    apiKey: 'k1',
+    apikey: 'k2',
+    token: 't1',
+    secret: 's1',
+    password: 'p1',
+    cookie: 'c1',
+    authorization: 'Bearer xyz',
+    databasePath: 'C:\\db\\app.sqlite',
+    certsDir: '/etc/vreconder/certs',
+    relPath: 'vr/2026/demo.mp4',
+    name: 'demo.mp4',
+    sizeGB: 2.35,
+    assetId: 'asset-1',
+    rootId: 'root-1',
+    mediaProfileId: 'profile-1',
+    historyStatus: 'WATCHED',
+    effectivePlayCount: 4,
+    totalWatchSeconds: 320,
+    lastPlayedAt: '2026-12-25T09:00:00Z',
+    isFavorite: true,
+    isDisliked: false,
+    allowed: true,
+    classification: 'LAN_PAIRED',
+    reason: 'PAIRED_DEVICE_CAPABILITY_ALLOWED',
+    matchedEnvelopeId: 'env-01',
+    allowedNextActions: ['PLAY', 'REPORT_PROGRESS'],
+    streamUrl: '/video?path=vr%2F2026%2Fdemo.mp4',
+    catalogApi: '/api/videos'
+  };
+
+  const preCheck = checkResponseExposurePolicy(payload, ACTOR_ROLE.PAIRED_DEVICE);
+  assert.equal(preCheck.allowed, false);
+  assert.ok(preCheck.violations.includes('path:host_filesystem_path'));
+  assert.ok(preCheck.violations.includes('source:host_filesystem_path'));
+  assert.ok(preCheck.violations.includes('uncPath:host_filesystem_path'));
+  assert.ok(preCheck.violations.includes('posixUsers:host_filesystem_path'));
+  assert.ok(preCheck.violations.includes('posixHome:host_filesystem_path'));
+  assert.ok(preCheck.violations.includes('posixVar:host_filesystem_path'));
+  for (const k of ['apiKey', 'apikey', 'token', 'secret', 'password', 'cookie', 'authorization', 'databasePath', 'certsDir']) {
+    assert.ok(preCheck.violations.includes(k), `Expected violation for ${k}`);
+  }
+
+  const sanitized = sanitizeForClientExposure(payload);
+  assert.equal(sanitized.path, '[REDACTED_PATH]');
+  assert.equal(sanitized.source, '[REDACTED_PATH]');
+  assert.equal(sanitized.uncPath, '[REDACTED_PATH]');
+  assert.equal(sanitized.posixUsers, '[REDACTED_PATH]');
+  assert.equal(sanitized.posixHome, '[REDACTED_PATH]');
+  assert.equal(sanitized.posixVar, '[REDACTED_PATH]');
+  for (const k of ['apiKey', 'apikey', 'token', 'secret', 'password', 'cookie', 'authorization', 'databasePath', 'certsDir']) {
+    assert.equal(sanitized[k], undefined, `Expected ${k} stripped`);
+  }
+
+  assert.equal(sanitized.relPath, 'vr/2026/demo.mp4');
+  assert.equal(sanitized.name, 'demo.mp4');
+  assert.equal(sanitized.sizeGB, 2.35);
+  assert.equal(sanitized.assetId, 'asset-1');
+  assert.equal(sanitized.rootId, 'root-1');
+  assert.equal(sanitized.mediaProfileId, 'profile-1');
+  assert.equal(sanitized.historyStatus, 'WATCHED');
+  assert.equal(sanitized.effectivePlayCount, 4);
+  assert.equal(sanitized.totalWatchSeconds, 320);
+  assert.equal(sanitized.lastPlayedAt, '2026-12-25T09:00:00Z');
+  assert.equal(sanitized.isFavorite, true);
+  assert.equal(sanitized.isDisliked, false);
+  assert.equal(sanitized.allowed, true);
+  assert.equal(sanitized.classification, 'LAN_PAIRED');
+  assert.equal(sanitized.reason, 'PAIRED_DEVICE_CAPABILITY_ALLOWED');
+  assert.equal(sanitized.matchedEnvelopeId, 'env-01');
+  assert.deepEqual(sanitized.allowedNextActions, ['PLAY', 'REPORT_PROGRESS']);
+  assert.equal(sanitized.streamUrl, '/video?path=vr%2F2026%2Fdemo.mp4');
+  assert.equal(sanitized.catalogApi, '/api/videos');
+
+  const postCheck = checkResponseExposurePolicy(sanitized, ACTOR_ROLE.PAIRED_DEVICE);
+  assert.equal(postCheck.allowed, true);
+  assert.deepEqual(postCheck.violations, []);
 });
 
 console.log(`\n=== SUMMARY: ${passed} passed, ${failed} failed ===`);
