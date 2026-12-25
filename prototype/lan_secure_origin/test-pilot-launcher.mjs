@@ -36,14 +36,23 @@ function makeTempPilotDir(label) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `vreconder-pilot-test-${label}-`));
 }
 
-function httpsGetJson(port, reqPath) {
+function httpsRequestJson({ port, method = 'GET', reqPath, ca, headers = {}, body = null }) {
   return new Promise((resolve, reject) => {
-    const req = https.get(
+    const payload = body !== null ? JSON.stringify(body) : null;
+    const reqHeaders = { ...headers };
+    if (payload !== null) {
+      reqHeaders['Content-Type'] = 'application/json';
+      reqHeaders['Content-Length'] = Buffer.byteLength(payload);
+    }
+    const req = https.request(
       {
         hostname: '127.0.0.1',
         port,
         path: reqPath,
-        rejectUnauthorized: false
+        method,
+        ca,
+        rejectUnauthorized: Boolean(ca),
+        headers: reqHeaders
       },
       (res) => {
         let raw = '';
@@ -51,12 +60,18 @@ function httpsGetJson(port, reqPath) {
         res.on('end', () => {
           let json = null;
           try { json = JSON.parse(raw); } catch {}
-          resolve({ status: res.statusCode, json, text: raw });
+          resolve({ status: res.statusCode, headers: res.headers, json, text: raw });
         });
       }
     );
     req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
   });
+}
+
+function httpsGetJson(port, reqPath) {
+  return httpsRequestJson({ port, method: 'GET', reqPath });
 }
 
 function runCliSync(args) {
@@ -279,6 +294,98 @@ await test('--lan-preview reports sanitized LAN config while keeping host === 12
     assert.equal(diag.host, '127.0.0.1');
     assert.equal(diag.lanPreview.actualBoundHost, '127.0.0.1');
   } finally {
+    fs.rmSync(pilotDir, { recursive: true, force: true });
+  }
+});
+
+await test('cold start populates smart queue with 2 synthetic scenes and stable assetIds across restarts', async () => {
+  const pilotDir = makeTempPilotDir('cold-start-queue');
+  let started = null;
+
+  async function pairAndFetchQueue(httpsPort, ca) {
+    const createRes = await httpsRequestJson({
+      port: httpsPort,
+      method: 'POST',
+      reqPath: '/api/pairing/create',
+      ca
+    });
+    assert.equal(createRes.status, 200);
+    assert.ok(typeof createRes.json?.code === 'string' && createRes.json.code.length >= 8);
+
+    const exchangeRes = await httpsRequestJson({
+      port: httpsPort,
+      method: 'POST',
+      reqPath: '/api/pairing/exchange',
+      ca,
+      body: { code: createRes.json.code }
+    });
+    assert.equal(exchangeRes.status, 200);
+    assert.equal(exchangeRes.json?.paired, true);
+
+    const rawSetCookie = Array.isArray(exchangeRes.headers['set-cookie'])
+      ? exchangeRes.headers['set-cookie'][0]
+      : exchangeRes.headers['set-cookie'];
+    assert.ok(typeof rawSetCookie === 'string', 'Expected Set-Cookie header');
+    const sessionCookie = rawSetCookie.split(';')[0];
+
+    const queueRes = await httpsRequestJson({
+      port: httpsPort,
+      method: 'GET',
+      reqPath: '/api/queue',
+      ca,
+      headers: { Cookie: sessionCookie }
+    });
+    assert.equal(queueRes.status, 200);
+    assert.equal(queueRes.json?.ok, true);
+    assert.equal(queueRes.json?.counts?.inputScenes, 2);
+    assert.equal(queueRes.json?.counts?.uniqueAssets, 2);
+    assert.equal(queueRes.json?.queue?.diagnostics?.totalQueued, 2);
+    assert.equal(queueRes.json?.queue?.frozenItems?.length, 2);
+
+    const refreshRes = await httpsRequestJson({
+      port: httpsPort,
+      method: 'POST',
+      reqPath: '/api/queue/refresh',
+      ca,
+      headers: { Cookie: sessionCookie },
+      body: { mode: 'DEFAULT' }
+    });
+    assert.equal(refreshRes.status, 200);
+    assert.equal(refreshRes.json?.refreshed, true);
+    assert.equal(refreshRes.json?.counts?.inputScenes, 2);
+    assert.equal(refreshRes.json?.counts?.uniqueAssets, 2);
+    assert.equal(refreshRes.json?.queue?.diagnostics?.totalQueued, 2);
+    assert.equal(refreshRes.json?.queue?.frozenItems?.length, 2);
+
+    return refreshRes.json.queue.frozenItems.map((item) => item.assetId);
+  }
+
+  try {
+    started = await startIsolatedPilot({
+      pilotDir,
+      httpPort: 0,
+      httpsPort: 0
+    });
+    const ca = fs.readFileSync(path.join(pilotDir, 'certs', 'ca.crt'));
+    const firstAssetIds = await pairAndFetchQueue(started.httpsPort, ca);
+
+    await stopIsolatedPilot({ pilotDir });
+    started = null;
+
+    started = await startIsolatedPilot({
+      pilotDir,
+      httpPort: 0,
+      httpsPort: 0
+    });
+    const secondAssetIds = await pairAndFetchQueue(started.httpsPort, ca);
+
+    assert.deepEqual(secondAssetIds, firstAssetIds);
+    assert.equal(new Set(firstAssetIds).size, 2);
+
+    await stopIsolatedPilot({ pilotDir });
+    started = null;
+  } finally {
+    if (started) await stopIsolatedPilot({ pilotDir }).catch(() => {});
     fs.rmSync(pilotDir, { recursive: true, force: true });
   }
 });

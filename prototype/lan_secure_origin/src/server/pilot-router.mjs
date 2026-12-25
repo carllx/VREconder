@@ -177,6 +177,15 @@ export function createPilotRouter(options = {}) {
   let historyStore = null;
   let adapter = null;
   const trackedSessions = new Map();
+  let boundPorts = {
+    httpPort: options.httpPort,
+    httpsPort: options.httpsPort
+  };
+
+  function setBoundPorts({ httpPort, httpsPort } = {}) {
+    if (httpPort !== undefined) boundPorts.httpPort = httpPort;
+    if (httpsPort !== undefined) boundPorts.httpsPort = httpsPort;
+  }
 
   function ensurePilotInitialized() {
     if (!authService) {
@@ -342,15 +351,47 @@ export function createPilotRouter(options = {}) {
     return trackedSessions.size;
   }
 
-  function resolvePairingUrl(req, isHttps) {
-    const localIps = getLocalIPs();
-    const primaryIp = localIps.find((ip) => ip.startsWith('192.168.')) || localIps[0] || '127.0.0.1';
-    let httpsPort = options.httpsPort || 8443;
-    if (!options.httpsPort && isHttps && typeof req.headers?.host === 'string') {
+  function resolveLanEndpoints(req, isHttps) {
+    const candidateLanIps = getLocalIPs();
+    const primaryIp = candidateLanIps.find((ip) => ip.startsWith('192.168.')) || candidateLanIps[0] || '127.0.0.1';
+    const dynamicPorts = typeof options.getPorts === 'function' ? options.getPorts() : null;
+
+    const rawHttpsPort = boundPorts.httpsPort !== undefined
+      ? boundPorts.httpsPort
+      : (dynamicPorts?.httpsPort !== undefined ? dynamicPorts.httpsPort : options.httpsPort);
+    let httpsPort = (typeof rawHttpsPort === 'number' && rawHttpsPort > 0) ? rawHttpsPort : null;
+    if (!httpsPort && rawHttpsPort !== null && isHttps && typeof req.headers?.host === 'string') {
       const portMatch = req.headers.host.match(/:(\d+)$/);
       if (portMatch) httpsPort = Number.parseInt(portMatch[1], 10);
     }
-    return `https://${primaryIp}:${httpsPort}/pair`;
+    if (!httpsPort && rawHttpsPort !== null) {
+      httpsPort = 8443;
+    }
+
+    const rawHttpPort = boundPorts.httpPort !== undefined
+      ? boundPorts.httpPort
+      : (dynamicPorts?.httpPort !== undefined ? dynamicPorts.httpPort : options.httpPort);
+    let httpPort = (typeof rawHttpPort === 'number' && rawHttpPort > 0) ? rawHttpPort : null;
+    if (!httpPort && rawHttpPort !== null && !isHttps && typeof req.headers?.host === 'string') {
+      const portMatch = req.headers.host.match(/:(\d+)$/);
+      if (portMatch) httpPort = Number.parseInt(portMatch[1], 10);
+    }
+    if (!httpPort && rawHttpPort !== null) {
+      httpPort = 8080;
+    }
+
+    return {
+      primaryIp,
+      candidateLanIps,
+      httpsPort,
+      httpPort,
+      pairingUrl: httpsPort ? `https://${primaryIp}:${httpsPort}/pair` : null,
+      caOnboardingUrl: httpPort ? `http://${primaryIp}:${httpPort}/` : null
+    };
+  }
+
+  function resolvePairingUrl(req, isHttps) {
+    return resolveLanEndpoints(req, isHttps).pairingUrl;
   }
 
   async function handlePilotRoutes(req, res, pathname, urlObj, isHttps, baseDir) {
@@ -392,11 +433,14 @@ export function createPilotRouter(options = {}) {
         sendJson(res, 403, { error: 'PC_LOOPBACK_ONLY' });
         return true;
       }
+      const endpoints = resolveLanEndpoints(req, isHttps);
       sendJson(res, 200, {
         pilotEnabled: true,
         activeSessionsCount: countActiveSessions(),
         watchSummary: buildWatchSummary(),
-        pairingUrl: resolvePairingUrl(req, isHttps)
+        pairingUrl: endpoints.pairingUrl,
+        caOnboardingUrl: endpoints.caOnboardingUrl,
+        candidateLanIps: endpoints.candidateLanIps
       });
       return true;
     }
@@ -423,7 +467,15 @@ export function createPilotRouter(options = {}) {
       if (pathname === '/api/pairing/create' && req.method === 'POST') {
         const result = authService.createPairingCode(reqCtx);
         if (result.allowed) {
-          sendJson(res, 200, { code: result.code, expiresAt: result.expiresAt });
+          const endpoints = resolveLanEndpoints(req, isHttps);
+          const pairingUrl = endpoints.pairingUrl
+            ? `${endpoints.pairingUrl}?code=${encodeURIComponent(result.code)}`
+            : null;
+          sendJson(res, 200, {
+            code: result.code,
+            expiresAt: result.expiresAt,
+            ...(pairingUrl ? { pairingUrl } : {})
+          });
         } else {
           sendJson(res, result.statusCode, { error: result.reason });
         }
@@ -517,6 +569,7 @@ export function createPilotRouter(options = {}) {
     get authService() { return authService; },
     get historyStore() { return historyStore; },
     get adapter() { return adapter; },
+    setBoundPorts,
     handlePilotRoutes,
     authorizeLegacyRoute,
     close

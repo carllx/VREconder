@@ -27,6 +27,38 @@ function setPilotError(message = '') {
   }
 }
 
+function renderCaOnboardingHint(caOnboardingUrl) {
+  const body = document.getElementById('pilotControlsBody');
+  if (!body) return;
+  let hintEl = document.getElementById('txtCaOnboardingHint');
+  if (!caOnboardingUrl) {
+    if (hintEl) hintEl.style.display = 'none';
+    return;
+  }
+  if (!hintEl) {
+    hintEl = document.createElement('div');
+    hintEl.id = 'txtCaOnboardingHint';
+    hintEl.style.cssText = 'margin-top:6px; font-size:0.74rem; color:var(--muted);';
+    const linkRow = document.getElementById('pilotPairingLinkRow');
+    if (linkRow && linkRow.parentNode === body) {
+      linkRow.insertAdjacentElement('afterend', hintEl);
+    } else {
+      body.appendChild(hintEl);
+    }
+  }
+  hintEl.style.display = 'block';
+  hintEl.textContent = '';
+  hintEl.append('First-time iPhone CA Setup: ');
+  const caLink = document.createElement('a');
+  caLink.href = caOnboardingUrl;
+  caLink.target = '_blank';
+  caLink.rel = 'noopener';
+  caLink.style.cssText = 'color:#38bdf8; word-break:break-all;';
+  caLink.textContent = caOnboardingUrl;
+  hintEl.appendChild(caLink);
+  hintEl.append(' (install & trust ca.crt before /pair)');
+}
+
 function renderPilotSummary(data) {
   pilotEnabled = Boolean(data && data.pilotEnabled);
 
@@ -74,6 +106,7 @@ function renderPilotSummary(data) {
       lnk.textContent = data.pairingUrl;
     }
   }
+  renderCaOnboardingHint(data.caOnboardingUrl);
 }
 
 async function fetchPilotSummary() {
@@ -139,7 +172,7 @@ async function createPairingCode() {
       txtCode.textContent = `Code: ${codeData.code}`;
     }
     const basePairUrl = (summaryData && summaryData.pairingUrl) || `${window.location.origin}/pair`;
-    const fullUrl = `${basePairUrl}?code=${encodeURIComponent(codeData.code)}`;
+    const fullUrl = codeData.pairingUrl || `${basePairUrl}?code=${encodeURIComponent(codeData.code)}`;
     if (lnk) {
       lnk.href = fullUrl;
       lnk.textContent = fullUrl;

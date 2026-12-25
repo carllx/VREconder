@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createVreconderServer } from './server.mjs';
 import { ensureCertificates, getLocalIPs } from './src/server/cert-helper.mjs';
+import { createPilotSyntheticCatalogProvider } from './src/server/pilot-trial-catalog-provider.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -262,6 +263,10 @@ export async function startIsolatedPilot(options = {}) {
     throw new Error(`Pilot already running with PID ${existingPid.pid} (${paths.pidFile})`);
   }
 
+  const catalogProvider = !legacy
+    ? createPilotSyntheticCatalogProvider({ mediaDir: paths.mediaDir })
+    : null;
+
   const server = await createVreconderServer({
     host,
     httpPort,
@@ -272,7 +277,15 @@ export async function startIsolatedPilot(options = {}) {
     autoScan: false,
     disableHeartbeat: options.disableHeartbeat ?? true,
     quiet: options.quiet ?? true,
-    pilot: { enabled: !legacy, storageDir: paths.storageDir }
+    pilot: {
+      enabled: !legacy,
+      storageDir: paths.storageDir,
+      ...(catalogProvider ? {
+        stashSnapshotProvider: catalogProvider.stashSnapshotProvider,
+        rootAvailability: catalogProvider.rootAvailability,
+        instanceId: catalogProvider.instanceId
+      } : {})
+    }
   });
 
   const pidRecord = {

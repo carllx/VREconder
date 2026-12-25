@@ -539,6 +539,11 @@ export async function createVreconderServer(options = {}) {
     }
   }
 
+  pilot.setBoundPorts({
+    httpPort: boundHttpPort,
+    httpsPort: disableHttps ? null : boundHttpsPort
+  });
+
   const heartbeatTimer = disableHeartbeat
     ? null
     : setInterval(() => {
