@@ -1,6 +1,7 @@
 // ==========================================
 // PC Controller — Smart Playback Pilot Panel (Issue #34)
 // ==========================================
+import { initControlledDirectoryBrowser, refreshControlledDirectoryBrowser } from './controller-directory-browser.js';
 
 let pilotEnabled = false;
 let pollTimer = null;
@@ -129,6 +130,7 @@ function renderPilotSummary(data) {
   }
   renderCaOnboardingHint(data.caOnboardingUrl);
   renderPreferencesPanel(data);
+  refreshControlledDirectoryBrowser();
 }
 
 function ensurePreferenceQueueModes() {
@@ -361,6 +363,7 @@ export function initPilotPanel() {
     };
   }
 
+  initControlledDirectoryBrowser();
   fetchPilotSummary();
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(fetchPilotSummary, 4000);

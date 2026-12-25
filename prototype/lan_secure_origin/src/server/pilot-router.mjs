@@ -7,6 +7,7 @@ import { getLocalIPs } from './cert-helper.mjs';
 import { createPersistentWatchHistoryStore } from '../telemetry/watch-history-persistence.mjs';
 import { createPreferenceStore } from '../telemetry/preference-store.mjs';
 import { createWatchHistoryServiceAdapter } from '../telemetry/watch-history-service-adapter.mjs';
+import { createControlledDirectoryManager, handleControlledDirectoryRoute } from './controlled-directory-router.mjs';
 
 function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8', ...extraHeaders });
@@ -142,11 +143,24 @@ export function createPilotRouter(options = {}) {
   let historyStore = null;
   let preferenceStore = null;
   let adapter = null;
+  let controlledDirectoryManager = options.controlledDirectoryManager || null;
   const trackedSessions = new Map();
   let boundPorts = {
     httpPort: options.httpPort,
     httpsPort: options.httpsPort
   };
+
+  function getControlledDirectoryManager() {
+    if (!controlledDirectoryManager && Array.isArray(options.authorizedRoots)) {
+      const storageDir = options.storageDir || path.join(options.baseDir || process.cwd(), 'pilot_watch_history');
+      controlledDirectoryManager = createControlledDirectoryManager({
+        storageDir, authorizedRoots: options.authorizedRoots, initialActiveRoot: options.initialActiveRoot || null,
+        admissionsByPath: options.admissionsByPath || {}, failedByPath: options.failedByPath || {},
+        onActiveRootChanged: options.onActiveRootChanged || null
+      });
+    }
+    return controlledDirectoryManager;
+  }
 
   function setBoundPorts({ httpPort, httpsPort } = {}) {
     if (httpPort !== undefined) boundPorts.httpPort = httpPort;
@@ -380,6 +394,19 @@ export function createPilotRouter(options = {}) {
     }
 
     const { reqView, reqCtx, transport } = buildRequestContext(req, isHttps);
+
+    if (pathname.startsWith('/api/controlled-directory/')) {
+      const dirManager = getControlledDirectoryManager();
+      if (!isStrictLoopbackAddress(reqCtx.remoteAddress) && pilotEnabled && authService) {
+        const auth = authService.authorizeRequest(reqView, { capability: CAPABILITY.PLAYBACK_READ_STREAM, transport });
+        reqCtx.isPairedHttps = auth.allowed;
+        reqCtx.authStatusCode = auth.statusCode;
+        reqCtx.authReason = auth.reason;
+      }
+      return await handleControlledDirectoryRoute(req, res, pathname, urlObj, reqCtx, dirManager, {
+        sendJson, readJsonBody, isStrictLoopbackAddress
+      });
+    }
 
     if (pathname === '/api/pilot/toggle' && req.method === 'POST') {
       if (!isStrictLoopbackAddress(reqCtx.remoteAddress)) {
