@@ -87,14 +87,18 @@ export function mapStashGraphQLResponse(gqlPayload, options = {}) {
     return {
       ok: false,
       isCompleteSnapshot: false,
+      snapshotCompletenessReason: graphqlErrors.length > 0 ? 'GRAPHQL_ERRORS' : 'MISSING_INSTANCE_NAMESPACE',
       graphqlErrors: Object.freeze([...graphqlErrors]),
       counts: {
         inputScenes: 0,
+        declaredSceneCount: null,
         inputFileRefs: 0,
         expandedObservations: 0,
-        preRejectedCount: 1,
-        emittedItems: 0,
+        preRejectedFileCount: 0,
+        sceneErrorCount: 0,
+        quarantinedGroups: 1,
         quarantinedObservations: 1,
+        emittedItems: 0,
         uniqueAssets: 0
       },
       items: Object.freeze([]),
@@ -119,6 +123,8 @@ export function mapStashGraphQLResponse(gqlPayload, options = {}) {
   const dataRoot = (gqlPayload && typeof gqlPayload === 'object' && 'data' in gqlPayload)
     ? gqlPayload.data
     : gqlPayload;
+  const declaredCount = dataRoot?.findScenes?.count;
+  const validCount = Number.isSafeInteger(declaredCount) && declaredCount >= 0;
   const scenes = dataRoot?.findScenes?.scenes;
 
   if (!Array.isArray(scenes)) {
@@ -133,14 +139,18 @@ export function mapStashGraphQLResponse(gqlPayload, options = {}) {
     return {
       ok: false,
       isCompleteSnapshot: false,
+      snapshotCompletenessReason: graphqlErrors.length > 0 ? 'GRAPHQL_ERRORS' : 'MISSING_FIND_SCENES_ARRAY',
       graphqlErrors: Object.freeze([...graphqlErrors]),
       counts: {
         inputScenes: 0,
+        declaredSceneCount: validCount ? declaredCount : null,
         inputFileRefs: 0,
         expandedObservations: 0,
-        preRejectedCount: 1,
-        emittedItems: 0,
+        preRejectedFileCount: 0,
+        sceneErrorCount: 0,
+        quarantinedGroups: 1,
         quarantinedObservations: 1,
+        emittedItems: 0,
         uniqueAssets: 0
       },
       items: Object.freeze([]),
@@ -149,12 +159,15 @@ export function mapStashGraphQLResponse(gqlPayload, options = {}) {
   }
 
   let inputFileRefs = 0;
+  let sceneErrorCount = 0;
+  let preRejectedFileCount = 0;
   const rawObservations = [];
   const preQuarantined = [];
 
   for (let sIdx = 0; sIdx < scenes.length; sIdx++) {
     const scene = scenes[sIdx];
     if (!scene || typeof scene !== 'object') {
+      sceneErrorCount++;
       preQuarantined.push({
         assetId: `stash:${instanceId}:invalid-scene-${sIdx}`,
         reason: QUARANTINE_REASON.INVALID_ATTRIBUTES,
@@ -165,6 +178,7 @@ export function mapStashGraphQLResponse(gqlPayload, options = {}) {
 
     const files = scene.files;
     if (!Array.isArray(files)) {
+      sceneErrorCount++;
       preQuarantined.push({
         assetId: `stash:${instanceId}:scene-missing-files-${scene.id ?? sIdx}`,
         reason: QUARANTINE_REASON.INVALID_ATTRIBUTES,
@@ -177,6 +191,7 @@ export function mapStashGraphQLResponse(gqlPayload, options = {}) {
       inputFileRefs++;
       const file = files[fIdx];
       if (!file || typeof file !== 'object') {
+        preRejectedFileCount++;
         preQuarantined.push({
           assetId: `stash:${instanceId}:invalid-file-${sIdx}-${fIdx}`,
           reason: QUARANTINE_REASON.INVALID_ATTRIBUTES,
@@ -190,6 +205,7 @@ export function mapStashGraphQLResponse(gqlPayload, options = {}) {
         ? String(file.id).trim()
         : '';
       if (!rawFileId) {
+        preRejectedFileCount++;
         preQuarantined.push({
           assetId: `stash:${instanceId}:missing-file-id-${sIdx}-${fIdx}`,
           reason: QUARANTINE_REASON.AMBIGUOUS_IDENTITY,
@@ -201,6 +217,7 @@ export function mapStashGraphQLResponse(gqlPayload, options = {}) {
 
       // Validate file.path, file.size (non-negative safe integer), file.duration (non-negative finite number).
       if (typeof file.path !== 'string' || file.path.trim() === '') {
+        preRejectedFileCount++;
         preQuarantined.push({
           assetId,
           reason: QUARANTINE_REASON.INVALID_ATTRIBUTES,
@@ -209,6 +226,7 @@ export function mapStashGraphQLResponse(gqlPayload, options = {}) {
         continue;
       }
       if (typeof file.size !== 'number' || !Number.isSafeInteger(file.size) || file.size < 0) {
+        preRejectedFileCount++;
         preQuarantined.push({
           assetId,
           reason: QUARANTINE_REASON.INVALID_ATTRIBUTES,
@@ -217,6 +235,7 @@ export function mapStashGraphQLResponse(gqlPayload, options = {}) {
         continue;
       }
       if (typeof file.duration !== 'number' || !Number.isFinite(file.duration) || file.duration < 0) {
+        preRejectedFileCount++;
         preQuarantined.push({
           assetId,
           reason: QUARANTINE_REASON.INVALID_ATTRIBUTES,
@@ -236,6 +255,7 @@ export function mapStashGraphQLResponse(gqlPayload, options = {}) {
       const favCheck = parseStrictPreferenceBoolean(extPrefs.isFavorite);
       const disCheck = parseStrictPreferenceBoolean(extPrefs.isDisliked);
       if (!favCheck.valid || !disCheck.valid) {
+        preRejectedFileCount++;
         preQuarantined.push({
           assetId,
           reason: QUARANTINE_REASON.INVALID_ATTRIBUTES,
@@ -299,20 +319,44 @@ export function mapStashGraphQLResponse(gqlPayload, options = {}) {
   // Delegate path containment, normalization, and conflict quarantine to catalog-snapshot-provider.
   const snapshot = transformCatalogRecords(rawObservations, rootAvailability);
   const allQuarantined = Object.freeze([...preQuarantined, ...snapshot.quarantinedItems]);
+  const quarantinedGroups = snapshot.quarantinedItems.length;
+  const quarantinedObservations = snapshot.quarantinedItems.reduce(
+    (sum, q) => sum + ((Number.isInteger(q.candidateCount) && q.candidateCount > 0) ? q.candidateCount : 1),
+    0
+  );
+  const emittedItems = snapshot.items.length;
   const uniqueAssets = new Set(snapshot.items.map(item => item.assetId)).size;
   const hasErrors = graphqlErrors.length > 0;
+  const isCompleteSnapshot = !hasErrors && validCount && scenes.length === declaredCount && sceneErrorCount === 0;
+
+  let snapshotCompletenessReason = 'COMPLETE';
+  if (hasErrors) {
+    snapshotCompletenessReason = 'GRAPHQL_ERRORS';
+  } else if (!validCount) {
+    snapshotCompletenessReason = 'MISSING_OR_INVALID_SCENE_COUNT';
+  } else if (scenes.length < declaredCount) {
+    snapshotCompletenessReason = 'INCOMPLETE_SCENE_PAGE';
+  } else if (scenes.length > declaredCount) {
+    snapshotCompletenessReason = 'SCENE_COUNT_MISMATCH';
+  } else if (sceneErrorCount > 0) {
+    snapshotCompletenessReason = 'SCENE_STRUCTURAL_ERRORS';
+  }
 
   return {
     ok: !hasErrors,
-    isCompleteSnapshot: !hasErrors,
+    isCompleteSnapshot,
+    snapshotCompletenessReason,
     graphqlErrors: Object.freeze([...graphqlErrors]),
     counts: {
       inputScenes: scenes.length,
+      declaredSceneCount: validCount ? declaredCount : null,
       inputFileRefs,
       expandedObservations: rawObservations.length,
-      preRejectedCount: preQuarantined.length,
-      emittedItems: snapshot.items.length,
-      quarantinedObservations: allQuarantined.length,
+      preRejectedFileCount,
+      sceneErrorCount,
+      quarantinedGroups,
+      quarantinedObservations,
+      emittedItems,
       uniqueAssets
     },
     items: snapshot.items,
