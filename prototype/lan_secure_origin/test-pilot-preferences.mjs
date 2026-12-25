@@ -79,7 +79,7 @@ function extractCookie(setCookie) {
 
 console.log('=== RUNNING PILOT PREFERENCES TESTS (Issue #34) ===\n');
 
-await test('1. PreferenceStore: atomic persistence, mutual exclusivity, strict types, and media file safety', async () => {
+await test('1. PreferenceStore: atomic persistence, independent Favorite/Disliked, hasConflict, strict types, media safety', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vre-pref-store-'));
   const dummyMedia = path.join(dir, 'sample.mp4');
   fs.writeFileSync(dummyMedia, 'media-bytes', 'utf8');
@@ -96,17 +96,22 @@ await test('1. PreferenceStore: atomic persistence, mutual exclusivity, strict t
     const favA = store1.setFavorite(idA, true);
     assert.equal(favA.isFavorite, true);
     assert.equal(favA.isDisliked, false);
+    assert.equal(favA.hasConflict, false);
 
-    // Setting disliked=true clears favorite=true cleanly
-    const disA = store1.setDisliked(idA, true);
-    assert.equal(disA.isFavorite, false);
-    assert.equal(disA.isDisliked, true);
+    // Setting disliked=true preserves favorite=true and sets hasConflict=true
+    const conflictA = store1.setDisliked(idA, true);
+    assert.equal(conflictA.isFavorite, true);
+    assert.equal(conflictA.isDisliked, true);
+    assert.equal(conflictA.hasConflict, true);
 
-    // Setting favorite=true clears disliked=true cleanly
-    const favAgain = store1.setFavorite(idA, true);
-    assert.equal(favAgain.isFavorite, true);
-    assert.equal(favAgain.isDisliked, false);
+    // Restoring (disliked=false) preserves favorite=true and clears hasConflict
+    const restoredA = store1.setDisliked(idA, false);
+    assert.equal(restoredA.isFavorite, true);
+    assert.equal(restoredA.isDisliked, false);
+    assert.equal(restoredA.hasConflict, false);
 
+    // Re-mark disliked=true on idA and idB for restart persistence of both flags together
+    store1.setDisliked(idA, true);
     store1.setDisliked(idB, true);
     assert.equal(store1.listPreferences().length, 2);
 
@@ -115,12 +120,13 @@ await test('1. PreferenceStore: atomic persistence, mutual exclusivity, strict t
     assert.ok(files.includes('pilot_preferences.json'));
     assert.equal(files.some((f) => f.includes('.tmp.')), false);
 
-    // Reload from disk preserves exact state and does not touch media
+    // Reload from disk preserves both isFavorite and isDisliked together and does not touch media
     const store2 = createPreferenceStore({ storageDir: dir });
     assert.deepEqual(store2.toExternalPreferencesByAssetId(), {
-      [idA]: { isFavorite: true, isDisliked: false },
+      [idA]: { isFavorite: true, isDisliked: true },
       [idB]: { isFavorite: false, isDisliked: true }
     });
+    assert.equal(store2.getPreference(idA).hasConflict, true);
     assert.equal(fs.readFileSync(dummyMedia, 'utf8'), 'media-bytes');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -218,6 +224,40 @@ await test('2. WatchHistoryServiceAdapter HTTP: auth gate, Dislike exclusion, FA
       const qRes = await request('http', port, { path: '/api/queue?mode=FAVORITES_ONLY' });
       assert.equal(qRes.status, 200);
       assert.deepEqual(qRes.json.queue.frozenItems.map((i) => i.assetId), [idFav]);
+
+      // Conflict semantics: Favorite -> mark Disliked -> excluded from all queues, then Restore -> re-enters FAVORITES_FIRST/ONLY
+      const conflictRes = await request('http', port, {
+        method: 'POST', path: '/api/preferences',
+        body: { assetId: idFav, isDisliked: true }
+      });
+      assert.equal(conflictRes.status, 200);
+      assert.equal(conflictRes.json.preference.isFavorite, true);
+      assert.equal(conflictRes.json.preference.isDisliked, true);
+      assert.equal(conflictRes.json.preference.hasConflict, true);
+
+      const listConflict = await request('http', port, { path: '/api/preferences' });
+      assert.equal(listConflict.json.conflictsCount, 1);
+
+      for (const mode of ['BALANCED', 'UNWATCHED_FIRST', 'FAVORITES_FIRST', 'FAVORITES_ONLY']) {
+        const mRes = await request('http', port, { path: `/api/queue?mode=${mode}` });
+        assert.equal(mRes.status, 200);
+        const ids = mRes.json.queue.frozenItems.map((i) => i.assetId);
+        assert.equal(ids.includes(idFav), false, `Disliked+Favorite item must exit ${mode}`);
+      }
+
+      const restoreRes = await request('http', port, {
+        method: 'POST', path: '/api/preferences',
+        body: { assetId: idFav, isDisliked: false }
+      });
+      assert.equal(restoreRes.status, 200);
+      assert.equal(restoreRes.json.preference.isDisliked, false);
+      assert.equal(restoreRes.json.preference.isFavorite, true);
+      assert.equal(restoreRes.json.preference.hasConflict, false);
+
+      const restoredFirst = await request('http', port, { path: '/api/queue?mode=FAVORITES_FIRST' });
+      assert.equal(restoredFirst.json.queue.frozenItems[0].assetId, idFav);
+      const restoredOnly = await request('http', port, { path: '/api/queue?mode=FAVORITES_ONLY' });
+      assert.deepEqual(restoredOnly.json.queue.frozenItems.map((i) => i.assetId), [idFav]);
     } finally {
       await new Promise((r) => s2.close(r));
     }

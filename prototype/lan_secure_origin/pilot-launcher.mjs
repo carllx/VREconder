@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createVreconderServer } from './server.mjs';
 import { ensureCertificates, getLocalIPs } from './src/server/cert-helper.mjs';
 import { createPilotSyntheticCatalogProvider } from './src/server/pilot-trial-catalog-provider.mjs';
+import { createRealMediaTrialStore, createRealMediaTrialProvider } from './src/server/real-media-trial-provider.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -232,16 +233,20 @@ export async function runPilotPreflight(options = {}) {
     errors.push(`Certificate check failed: ${err.message}`);
   }
 
-  let syntheticMedia = { ok: false, mediaDir: paths.mediaDir, fixtures: [] };
-  if (ffmpeg.ok) {
-    try {
-      syntheticMedia = ensureSyntheticMediaFixtures(paths.mediaDir, { forceRegenerate: Boolean(options.forceRegenerate) });
-    } catch (err) {
-      syntheticMedia = { ok: false, mediaDir: paths.mediaDir, fixtures: [], error: err.message };
-      errors.push(`Synthetic MP4 generation failed: ${err.message}`);
+  let syntheticMedia = { ok: true, mediaDir: paths.mediaDir, fixtures: [], skipped: Boolean(options.realMedia && !legacy) };
+  if (options.realMedia && !legacy) {
+    fs.mkdirSync(paths.mediaDir, { recursive: true });
+  } else if (!options.realMedia || legacy) {
+    if (ffmpeg.ok) {
+      try {
+        syntheticMedia = ensureSyntheticMediaFixtures(paths.mediaDir, { forceRegenerate: Boolean(options.forceRegenerate) });
+      } catch (err) {
+        syntheticMedia = { ok: false, mediaDir: paths.mediaDir, fixtures: [], error: err.message };
+        errors.push(`Synthetic MP4 generation failed: ${err.message}`);
+      }
+    } else {
+      syntheticMedia = { ok: false, mediaDir: paths.mediaDir, fixtures: [], error: 'Skipped because ffmpeg is unavailable' };
     }
-  } else {
-    syntheticMedia = { ok: false, mediaDir: paths.mediaDir, fixtures: [], error: 'Skipped because ffmpeg is unavailable' };
   }
 
   let storage = { ok: false, storageDir: paths.storageDir };
@@ -308,27 +313,53 @@ export async function startIsolatedPilot(options = {}) {
     throw new Error(`Pilot already running with PID ${existingPid.pid} (${paths.pidFile})`);
   }
 
-  const catalogProvider = !legacy
-    ? createPilotSyntheticCatalogProvider({ mediaDir: paths.mediaDir })
-    : null;
+  const realMedia = !legacy && Boolean(options.realMedia);
+  const pilotStorageDir = realMedia ? path.join(paths.storageDir, 'real_media') : paths.storageDir;
+  let realMediaProvider = null;
+  let catalogProvider = null;
+
+  if (realMedia) {
+    const trialStore = createRealMediaTrialStore({ storageDir: pilotStorageDir });
+    const patch = { enabled: true };
+    if (Array.isArray(options.realRoots)) patch.roots = options.realRoots.map((r) => (typeof r === 'string' ? { path: r } : r));
+    if (Array.isArray(options.realFiles)) patch.restrictedFiles = options.realFiles;
+    if (options.maxTrialItems !== undefined) patch.maxTrialItems = options.maxTrialItems;
+    else if (!fs.existsSync(trialStore.configPath)) patch.maxTrialItems = 5;
+    const trialConfig = trialStore.updateConfig(patch);
+
+    const admissionsPath = path.join(pilotStorageDir, 'real_media_admissions.json');
+    let existingAdmissionsByPath = options.existingAdmissionsByPath || null;
+    if (existingAdmissionsByPath) {
+      fs.mkdirSync(pilotStorageDir, { recursive: true });
+      const serializable = existingAdmissionsByPath instanceof Map ? Object.fromEntries(existingAdmissionsByPath) : existingAdmissionsByPath;
+      fs.writeFileSync(admissionsPath, JSON.stringify(serializable, null, 2), 'utf8');
+    } else if (fs.existsSync(admissionsPath)) {
+      try { existingAdmissionsByPath = JSON.parse(fs.readFileSync(admissionsPath, 'utf8')); } catch {}
+    }
+    realMediaProvider = createRealMediaTrialProvider({ config: trialConfig, existingAdmissionsByPath });
+    catalogProvider = realMediaProvider;
+  } else if (!legacy) {
+    catalogProvider = createPilotSyntheticCatalogProvider({ mediaDir: paths.mediaDir });
+  }
 
   const server = await createVreconderServer({
     host,
     httpPort,
     httpsPort,
     certsDir: paths.certsDir,
-    dataDir: paths.storageDir,
+    dataDir: pilotStorageDir,
     mediaRoot: paths.mediaDir,
     autoScan: false,
     disableHeartbeat: options.disableHeartbeat ?? true,
     quiet: options.quiet ?? true,
     pilot: {
       enabled: !legacy,
-      storageDir: paths.storageDir,
+      storageDir: pilotStorageDir,
       ...(catalogProvider ? {
         stashSnapshotProvider: catalogProvider.stashSnapshotProvider,
         rootAvailability: catalogProvider.rootAvailability,
-        instanceId: catalogProvider.instanceId
+        instanceId: catalogProvider.instanceId,
+        ...(realMediaProvider ? { realMediaProvider } : {})
       } : {})
     }
   });
@@ -339,11 +370,12 @@ export async function startIsolatedPilot(options = {}) {
     httpPort: server.httpPort,
     httpsPort: server.httpsPort,
     legacy,
+    realMedia,
     pilotEnabled: !legacy,
     pilotDir: paths.pilotDir,
     certsDir: paths.certsDir,
     mediaDir: paths.mediaDir,
-    storageDir: paths.storageDir,
+    storageDir: pilotStorageDir,
     startedAt: new Date().toISOString()
   };
 
@@ -464,8 +496,9 @@ export async function getIsolatedPilotStatus(options = {}) {
 function parseCliArgs(argv) {
   const flags = {
     start: false, stop: false, status: false, prepareOnly: false, lanPreview: false,
-    legacy: false, lan: false, json: false,
-    pilotDir: undefined, httpPort: undefined, httpsPort: undefined
+    legacy: false, lan: false, json: false, realMedia: false,
+    pilotDir: undefined, httpPort: undefined, httpsPort: undefined,
+    realRoots: undefined, realFiles: undefined, maxTrialItems: undefined
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -477,9 +510,13 @@ function parseCliArgs(argv) {
     else if (arg === '--legacy') flags.legacy = true;
     else if (arg === '--lan') flags.lan = true;
     else if (arg === '--json') flags.json = true;
+    else if (arg === '--real-media') flags.realMedia = true;
     else if (arg === '--pilot-dir' && argv[i + 1]) flags.pilotDir = argv[++i];
     else if (arg === '--http-port' && argv[i + 1]) flags.httpPort = Number.parseInt(argv[++i], 10);
     else if (arg === '--https-port' && argv[i + 1]) flags.httpsPort = Number.parseInt(argv[++i], 10);
+    else if (arg === '--real-roots' && argv[i + 1]) flags.realRoots = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    else if (arg === '--real-files' && argv[i + 1]) flags.realFiles = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
+    else if (arg === '--max-trial-items' && argv[i + 1]) flags.maxTrialItems = Number.parseInt(argv[++i], 10);
   }
   return flags;
 }
@@ -491,7 +528,11 @@ async function runCli(argv) {
     httpPort: Number.isFinite(flags.httpPort) ? flags.httpPort : undefined,
     httpsPort: Number.isFinite(flags.httpsPort) ? flags.httpsPort : undefined,
     legacy: flags.legacy,
-    lan: flags.lan
+    lan: flags.lan,
+    realMedia: flags.realMedia,
+    realRoots: flags.realRoots,
+    realFiles: flags.realFiles,
+    maxTrialItems: Number.isFinite(flags.maxTrialItems) ? flags.maxTrialItems : undefined
   };
 
   if (flags.stop) {

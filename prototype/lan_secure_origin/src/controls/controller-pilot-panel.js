@@ -5,6 +5,57 @@
 let pilotEnabled = false;
 let pollTimer = null;
 let lastQueueAssetIds = [];
+const assetLabelsById = new Map();
+const attemptedLabelIds = new Set();
+let labelsFetchPromise = null;
+let initialLabelsAttempted = false;
+
+function extractAssetLabel(item) {
+  if (!item || typeof item !== 'object') return '';
+  const direct = item.basename || item.title || item.name || item.filename;
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  const rawPath = item.filePath || item.relPath || item.path;
+  return (typeof rawPath === 'string' && rawPath.trim()) ? (rawPath.trim().split(/[\\/]/).pop() || '') : '';
+}
+
+function recordAssetLabels(items) {
+  if (!Array.isArray(items)) return;
+  for (const item of items) {
+    const label = extractAssetLabel(item);
+    if (item?.assetId && label) assetLabelsById.set(item.assetId, label);
+  }
+}
+
+async function ensureAssetLabels(assetIds = []) {
+  const missingIds = assetIds.filter((id) => !assetLabelsById.has(id) && !attemptedLabelIds.has(id));
+  if ((missingIds.length === 0 && (initialLabelsAttempted || assetLabelsById.size > 0)) || labelsFetchPromise) return false;
+  initialLabelsAttempted = true;
+  missingIds.forEach((id) => attemptedLabelIds.add(id));
+  let updated = false;
+  labelsFetchPromise = (async () => {
+    try {
+      const qRes = await fetch('/api/queue');
+      if (qRes.ok) {
+        const qData = await qRes.json().catch(() => ({}));
+        const qItems = qData.queue?.frozenItems || qData.queue?.items || [];
+        recordAssetLabels(qItems);
+        if (lastQueueAssetIds.length === 0 && Array.isArray(qItems) && qItems.length > 0) {
+          lastQueueAssetIds = qItems.map((it) => it?.assetId).filter(Boolean);
+        }
+        updated = true;
+      }
+      if (missingIds.some((id) => !assetLabelsById.has(id))) {
+        const vRes = await fetch('/api/videos');
+        if (vRes.ok) {
+          recordAssetLabels((await vRes.json().catch(() => ({}))).videos);
+          updated = true;
+        }
+      }
+    } catch (_) {} finally { labelsFetchPromise = null; }
+  })();
+  await labelsFetchPromise;
+  return updated;
+}
 
 function formatDuration(seconds) {
   const total = Math.max(0, Math.round(Number(seconds) || 0));
@@ -93,20 +144,27 @@ function ensurePreferenceQueueModes() {
   }
 }
 
-async function updateAssetPreference(assetId, patch) {
-  const res = await fetch('/api/preferences', {
+async function postJson(url, body) {
+  const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ assetId, ...patch })
+    body: JSON.stringify(body)
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    setPilotError(data.error || `Preference update failed (${res.status})`);
-    throw new Error(data.error || `Preference update failed (${res.status})`);
-  }
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
   setPilotError('');
-  await Promise.all([fetchPilotSummary(), refreshSmartQueue()]);
-  return data.preference;
+  return data;
+}
+
+async function updateAssetPreference(assetId, patch) {
+  try {
+    const data = await postJson('/api/preferences', { assetId, ...patch });
+    await Promise.all([fetchPilotSummary(), refreshSmartQueue()]);
+    return data.preference;
+  } catch (err) {
+    setPilotError(err.message);
+    throw err;
+  }
 }
 
 function renderPreferencesPanel(data) {
@@ -120,18 +178,25 @@ function renderPreferencesPanel(data) {
     body.appendChild(container);
   }
   const byAssetId = data?.preferences?.byAssetId || {};
+  recordAssetLabels(data?.watchSummary?.items);
+  recordAssetLabels(data?.preferences?.items);
   const assetIds = new Set(lastQueueAssetIds);
   for (const item of [...(data?.watchSummary?.items || []), ...(data?.preferences?.items || [])]) {
     if (item?.assetId) assetIds.add(item.assetId);
   }
 
   container.textContent = '';
+  const conflictsCount = Number(data?.preferences?.conflictsCount)
+    || Object.values(byAssetId).filter((p) => p?.isFavorite && p?.isDisliked).length;
   const header = document.createElement('div');
   header.style.cssText = 'font-size:0.74rem; font-weight:700; color:var(--muted); margin-bottom:4px;';
-  header.textContent = `Preferences (★ ${Number(data?.preferences?.favoritesCount) || 0} | 👎 ${Number(data?.preferences?.dislikedCount) || 0})`;
+  header.textContent = `Preferences (★ ${Number(data?.preferences?.favoritesCount) || 0} | 👎 ${Number(data?.preferences?.dislikedCount) || 0}${conflictsCount > 0 ? ` | ⚠️ ${conflictsCount}` : ''})`;
   container.appendChild(header);
 
   const sorted = Array.from(assetIds).sort((a, b) => a.localeCompare(b));
+  ensureAssetLabels(sorted).then((updated) => {
+    if (updated) renderPreferencesPanel(data);
+  });
   if (sorted.length === 0) {
     const empty = document.createElement('div');
     empty.style.cssText = 'font-size:0.72rem; color:#94a3b8;';
@@ -152,14 +217,23 @@ function renderPreferencesPanel(data) {
 
   for (const assetId of sorted.slice(0, 12)) {
     const pref = byAssetId[assetId] || { isFavorite: false, isDisliked: false };
+    const hasConflict = Boolean(pref.hasConflict ?? (pref.isFavorite && pref.isDisliked));
+    const displayName = assetLabelsById.get(assetId) || assetId;
+    const prefix = hasConflict ? '⚠️ ' : (pref.isFavorite ? '★ ' : (pref.isDisliked ? '👎 ' : ''));
     const row = document.createElement('div');
     row.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:6px; padding:3px 0; font-size:0.72rem;';
     const label = document.createElement('span');
     label.style.cssText = 'font-family:ui-monospace, monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1;';
     label.title = assetId;
-    label.textContent = `${pref.isFavorite ? '★ ' : (pref.isDisliked ? '👎 ' : '')}${assetId}`;
+    label.textContent = `${prefix}${displayName}`;
+    row.append(label);
+    if (hasConflict) {
+      const badge = document.createElement('span');
+      badge.style.cssText = 'color:#fbbf24; font-size:0.68rem; font-weight:700; white-space:nowrap;';
+      badge.textContent = '⚠️ Fav+Disliked (Excluded)';
+      row.append(badge);
+    }
     row.append(
-      label,
       makeBtn(pref.isFavorite ? 'Unfavorite' : 'Favorite', () => updateAssetPreference(assetId, { isFavorite: !pref.isFavorite }).catch(() => {})),
       makeBtn(pref.isDisliked ? 'Restore' : 'Dislike', () => updateAssetPreference(assetId, { isDisliked: !pref.isDisliked }).catch(() => {}))
     );
@@ -189,18 +263,8 @@ async function togglePilot() {
   const btn = document.getElementById('btnTogglePilot');
   if (btn) btn.disabled = true;
   try {
-    const res = await fetch('/api/pilot/toggle', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: !pilotEnabled })
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setPilotError(data.error || `Toggle failed (${res.status})`);
-    } else {
-      setPilotError('');
-      await fetchPilotSummary();
-    }
+    await postJson('/api/pilot/toggle', { enabled: !pilotEnabled });
+    await fetchPilotSummary();
   } catch (err) {
     setPilotError(err.message || 'Failed to toggle pilot');
   } finally {
@@ -214,28 +278,12 @@ async function createPairingCode() {
   const linkRow = document.getElementById('pilotPairingLinkRow');
   const lnk = document.getElementById('lnkPhoneAccess');
   if (btn) btn.disabled = true;
-
   try {
-    const [codeRes, summaryData] = await Promise.all([
-      fetch('/api/pairing/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }),
-      fetchPilotSummary()
-    ]);
-    const codeData = await codeRes.json().catch(() => ({}));
-    if (!codeRes.ok) {
-      setPilotError(codeData.error || `Pairing code failed (${codeRes.status})`);
-      return;
-    }
-    setPilotError('');
-    if (txtCode) {
-      txtCode.textContent = `Code: ${codeData.code}`;
-    }
-    const basePairUrl = (summaryData && summaryData.pairingUrl) || `${window.location.origin}/pair`;
+    const [codeData, summaryData] = await Promise.all([postJson('/api/pairing/create', {}), fetchPilotSummary()]);
+    if (txtCode) txtCode.textContent = `Code: ${codeData.code}`;
+    const basePairUrl = summaryData?.pairingUrl || `${window.location.origin}/pair`;
     const fullUrl = codeData.pairingUrl || `${basePairUrl}?code=${encodeURIComponent(codeData.code)}`;
-    if (lnk) {
-      lnk.href = fullUrl;
-      lnk.textContent = fullUrl;
-      lnk.dataset.hasCodeUrl = '1';
-    }
+    if (lnk) { lnk.href = fullUrl; lnk.textContent = fullUrl; lnk.dataset.hasCodeUrl = '1'; }
     if (linkRow) linkRow.style.display = 'block';
   } catch (err) {
     setPilotError(err.message || 'Failed to create pairing code');
@@ -250,19 +298,8 @@ async function revokeAllSessions() {
   const linkRow = document.getElementById('pilotPairingLinkRow');
   const lnk = document.getElementById('lnkPhoneAccess');
   if (btn) btn.disabled = true;
-
   try {
-    const res = await fetch('/api/pairing/revoke', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ all: true })
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setPilotError(data.error || `Revoke failed (${res.status})`);
-      return;
-    }
-    setPilotError('');
+    const data = await postJson('/api/pairing/revoke', { all: true });
     if (txtCode) txtCode.textContent = `Revoked (${data.revokedCount || 0})`;
     if (lnk) delete lnk.dataset.hasCodeUrl;
     if (linkRow) linkRow.style.display = 'none';
@@ -279,27 +316,15 @@ async function refreshSmartQueue() {
   const sel = document.getElementById('selPilotQueueMode');
   const statusEl = document.getElementById('txtPilotQueueStatus');
   if (btn) btn.disabled = true;
-
   try {
     const mode = sel ? sel.value : 'UNWATCHED_FIRST';
-    const res = await fetch('/api/queue/refresh', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode })
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setPilotError(data.error || `Queue refresh failed (${res.status})`);
-      return;
-    }
-    setPilotError('');
+    const data = await postJson('/api/queue/refresh', { mode });
     const items = Array.isArray(data.queue?.frozenItems)
       ? data.queue.frozenItems
       : (Array.isArray(data.queue?.items) ? data.queue.items : (Array.isArray(data.queue) ? data.queue : []));
+    recordAssetLabels(items);
     lastQueueAssetIds = items.map((it) => it?.assetId).filter(Boolean);
-    if (statusEl) {
-      statusEl.textContent = `Queue ready (${items.length} items, ${mode})`;
-    }
+    if (statusEl) statusEl.textContent = `Queue ready (${items.length} items, ${mode})`;
     await fetchPilotSummary();
   } catch (err) {
     setPilotError(err.message || 'Failed to refresh smart queue');

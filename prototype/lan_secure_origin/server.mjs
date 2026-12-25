@@ -120,6 +120,7 @@ export async function createVreconderServer(options = {}) {
     baseDir: dataDir,
     ...(options.pilot || {})
   });
+  const realMediaProvider = options.pilot?.realMediaProvider || null;
   const handlePilotDiagnosticsRoute = createPilotDiagnosticsHandler({ quiet });
 
   const sseClients = new Set();
@@ -406,10 +407,14 @@ export async function createVreconderServer(options = {}) {
     }
 
     if (pathname === '/api/videos') {
-      const activeRoot = getActiveMediaRoot();
-      let videos = getCachedVideos();
-      if (videos.length === 0) videos = scanRealVRVideos();
-      const payload = { mediaRoot: activeRoot, count: videos.length, videos };
+      let payload;
+      if (pilot.pilotEnabled && realMediaProvider) {
+        payload = realMediaProvider.listAllowedVideos();
+      } else {
+        let videos = getCachedVideos();
+        if (videos.length === 0) videos = scanRealVRVideos();
+        payload = { mediaRoot: getActiveMediaRoot(), count: videos.length, videos };
+      }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(auth ? auth.sanitize(payload) : payload));
       return;
@@ -418,8 +423,15 @@ export async function createVreconderServer(options = {}) {
     if (pathname === '/video' || pathname === '/sample.mp4') {
       const relParam = urlObj.searchParams.get('path');
       let targetPath = null;
-
-      if (relParam) {
+      if (pilot.pilotEnabled && realMediaProvider) {
+        const check = realMediaProvider.isPathAllowed(relParam || realMediaProvider.listAllowedVideos()?.videos?.[0]?.fullPath || '');
+        if (!check?.allowed) {
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'REAL_MEDIA_WHITELIST_DENIED', reason: check?.reason || 'Not in real-media whitelist' }));
+          return;
+        }
+        targetPath = check.resolvedPath || relParam;
+      } else if (relParam) {
         targetPath = resolveSecureMediaPath(relParam);
         if (!targetPath) {
           if (!quiet) console.warn(`[Security] Path outside allowed roots or missing: ${relParam}`);

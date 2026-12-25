@@ -40,10 +40,13 @@ function writeFileAtomicSync(fsOps, targetPath, content) {
 }
 
 function freezePreference(assetId, record) {
+  const isFavorite = Boolean(record?.isFavorite);
+  const isDisliked = Boolean(record?.isDisliked);
   return Object.freeze({
     assetId,
-    isFavorite: Boolean(record?.isFavorite),
-    isDisliked: Boolean(record?.isDisliked),
+    isFavorite,
+    isDisliked,
+    hasConflict: Boolean(isFavorite && isDisliked),
     updatedAt: record?.updatedAt ?? null
   });
 }
@@ -73,7 +76,7 @@ export function createPreferenceStore({ storageDir, fsOps = fs } = {}) {
     for (const [key, entry] of Object.entries(parsed.preferences)) {
       const assetId = assertValidAssetId(entry?.assetId ?? key);
       const isFavorite = entry?.isFavorite === true;
-      const isDisliked = !isFavorite && entry?.isDisliked === true;
+      const isDisliked = entry?.isDisliked === true;
       if (isFavorite || isDisliked) {
         records.set(assetId, {
           assetId,
@@ -105,7 +108,7 @@ export function createPreferenceStore({ storageDir, fsOps = fs } = {}) {
     const id = assertValidAssetId(assetId);
     const nextFav = assertStrictBoolean(flag, 'isFavorite');
     const prev = records.get(id);
-    const nextDisliked = nextFav ? false : Boolean(prev?.isDisliked);
+    const nextDisliked = Boolean(prev?.isDisliked);
 
     if (!nextFav && !nextDisliked) {
       records.delete(id);
@@ -125,7 +128,7 @@ export function createPreferenceStore({ storageDir, fsOps = fs } = {}) {
     const id = assertValidAssetId(assetId);
     const nextDisliked = assertStrictBoolean(flag, 'isDisliked');
     const prev = records.get(id);
-    const nextFav = nextDisliked ? false : Boolean(prev?.isFavorite);
+    const nextFav = Boolean(prev?.isFavorite);
 
     if (!nextFav && !nextDisliked) {
       records.delete(id);

@@ -15,6 +15,7 @@ import { DEFAULT_PILOT_INSTANCE_ID } from './src/server/pilot-trial-catalog-prov
 import {
   createRealMediaTrialProvider,
   createRealMediaTrialStore,
+  DEFAULT_MAX_TRIAL_ITEMS,
   DEFAULT_REAL_MEDIA_TRIAL_INSTANCE_ID,
   REAL_MEDIA_REUSE_ASSESSMENT,
   REAL_MEDIA_TRIAL_CONFIG_FILENAME
@@ -28,7 +29,12 @@ function cleanupDir(dir) {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
+function toPosix(p) {
+  return p.replace(/\\/g, '/');
+}
+
 // 1. Reuse assessment & default constants
+assert.equal(DEFAULT_MAX_TRIAL_ITEMS, 5);
 assert.equal(DEFAULT_REAL_MEDIA_TRIAL_INSTANCE_ID, 'vreconder-real-media-trial');
 assert.notEqual(DEFAULT_REAL_MEDIA_TRIAL_INSTANCE_ID, DEFAULT_PILOT_INSTANCE_ID);
 assert.ok(REAL_MEDIA_REUSE_ASSESSMENT.sharedCatalogContract.includes('transformCatalogRecords'));
@@ -36,7 +42,7 @@ assert.ok(REAL_MEDIA_REUSE_ASSESSMENT.mediaRootAndVideos.includes('/api/media-ro
 assert.ok(REAL_MEDIA_REUSE_ASSESSMENT.mediaRootAndVideos.includes('/api/videos'));
 assert.ok(REAL_MEDIA_REUSE_ASSESSMENT.stashGraphqlContract.includes(ADAPTER_STATUS.HOLD_PENDING_SCHEMA_EVIDENCE));
 
-// 2. Config persistence & restart restore (enabled: false by default)
+// 2. Config persistence & restart restore (enabled: false and maxTrialItems === 5 by default)
 {
   const storageDir = makeTempDir('real-trial-cfg-');
   try {
@@ -45,7 +51,7 @@ assert.ok(REAL_MEDIA_REUSE_ASSESSMENT.stashGraphqlContract.includes(ADAPTER_STAT
     assert.equal(initial.enabled, false);
     assert.deepEqual(initial.roots, []);
     assert.deepEqual(initial.restrictedFiles, []);
-    assert.equal(typeof initial.maxTrialItems, 'number');
+    assert.equal(initial.maxTrialItems, 5);
 
     const updated = store1.setConfig({
       enabled: true,
@@ -60,10 +66,8 @@ assert.ok(REAL_MEDIA_REUSE_ASSESSMENT.stashGraphqlContract.includes(ADAPTER_STAT
     assert.equal(updated.roots.length, 2);
     assert.ok(fs.existsSync(path.join(storageDir, REAL_MEDIA_TRIAL_CONFIG_FILENAME)));
 
-    // Simulate process restart with new store instance
     const store2 = createRealMediaTrialStore({ storageDir });
-    const restored = store2.getConfig();
-    assert.deepEqual(restored, updated);
+    assert.deepEqual(store2.getConfig(), updated);
   } finally {
     cleanupDir(storageDir);
   }
@@ -90,71 +94,142 @@ assert.ok(REAL_MEDIA_REUSE_ASSESSMENT.stashGraphqlContract.includes(ADAPTER_STAT
   const snap = provider.stashSnapshotProvider();
   assert.equal(snap.data.findScenes.count, 0);
   assert.equal(snap.data.findScenes.scenes.length, 0);
+  assert.equal(provider.listAllowedVideos().count, 0);
+  assert.equal(provider.isPathAllowed('clip_01.mp4').allowed, false);
   assert.equal(readDirCalls, 0);
   assert.equal(probeCalls, 0);
   assert.equal(provider.diagnostics.isolatedNamespace, 'vreconder-real-media-trial');
 }
 
-// 4. Multi-root + restrictedFiles + maxTrialItems cap + no re-probing already-admitted files
+// 4. Temp synthetic MP4s: un-admitted, zero-size, missing, and drifted files are excluded;
+//    no 1024/30.0 fabrication; whitelist containment via listAllowedVideos & isPathAllowed
 {
-  const probedPaths = [];
-  const mockRootMap = {
-    'M:/Mock/RootA': [
-      { path: 'M:/Mock/RootA/alpha.mp4', size: 10000, duration: 60 },
-      { path: 'M:/Mock/RootA/beta.mp4', size: 20000, duration: 90 },
-      { path: 'M:/Mock/RootA/ignored_not_in_restricted.mp4', size: 30000, duration: 120 }
-    ],
-    'M:/Mock/RootB': [
-      { path: 'M:/Mock/RootB/gamma.mp4', size: 40000, duration: 150 }
-    ],
-    'M:/Mock/OfflineRoot': [
-      { path: 'M:/Mock/OfflineRoot/offline.mp4', size: 50000, duration: 180 }
-    ]
-  };
+  const mediaRoot = makeTempDir('real-trial-media-');
+  const offlineRoot = makeTempDir('real-trial-offline-');
+  try {
+    const subDir = path.join(mediaRoot, 'sub');
+    fs.mkdirSync(subDir, { recursive: true });
 
-  const existingAdmissionsByPath = new Map([
-    ['M:/Mock/RootA/alpha.mp4', { allowed: true, classification: 'VR_READY', matchedEnvelopeId: 'env-1' }]
-  ]);
+    const admittedOkPath = path.join(mediaRoot, 'admitted_ok.mp4');
+    const admittedSubPath = path.join(subDir, 'admitted_sub.mp4');
+    const unadmittedPath = path.join(mediaRoot, 'unadmitted.mp4');
+    const zeroSizePath = path.join(mediaRoot, 'zero_size.mp4');
+    const missingPath = path.join(mediaRoot, 'missing_file.mp4');
+    const driftedSizePath = path.join(mediaRoot, 'drifted_size.mp4');
+    const driftedMtimePath = path.join(mediaRoot, 'drifted_mtime.mp4');
+    const outOfWhitelistPath = path.join(mediaRoot, 'not_in_restricted.mp4');
+    const offlineFilePath = path.join(offlineRoot, 'offline_clip.mp4');
 
-  const provider = createRealMediaTrialProvider({
-    config: {
-      enabled: true,
-      roots: [
-        { rootId: 'root-a', path: 'M:/Mock/RootA', accessible: true },
-        { rootId: 'root-b', path: 'M:/Mock/RootB', accessible: true },
-        { rootId: 'root-off', path: 'M:/Mock/OfflineRoot', accessible: false }
-      ],
-      restrictedFiles: [
-        'M:/Mock/RootA/alpha.mp4',
-        'M:/Mock/RootA/beta.mp4',
-        'M:/Mock/RootB/gamma.mp4',
-        'M:/Mock/OfflineRoot/offline.mp4'
-      ],
-      maxTrialItems: 2
-    },
-    existingAdmissionsByPath,
-    readDirFn: (rootPath) => mockRootMap[rootPath] || [],
-    probeFn: (entry) => probedPaths.push(entry.path)
-  });
+    fs.writeFileSync(admittedOkPath, Buffer.alloc(4096, 1));
+    fs.writeFileSync(admittedSubPath, Buffer.alloc(8192, 2));
+    fs.writeFileSync(unadmittedPath, Buffer.alloc(4096, 3));
+    fs.writeFileSync(zeroSizePath, Buffer.alloc(0));
+    fs.writeFileSync(driftedSizePath, Buffer.alloc(5000, 4));
+    fs.writeFileSync(driftedMtimePath, Buffer.alloc(6000, 5));
+    fs.writeFileSync(outOfWhitelistPath, Buffer.alloc(4096, 6));
+    fs.writeFileSync(offlineFilePath, Buffer.alloc(4096, 7));
 
-  assert.equal(provider.rootAvailability['root-a'].accessible, true);
-  assert.equal(provider.rootAvailability['root-off'].accessible, false);
+    const statOk = fs.statSync(admittedOkPath);
+    const statSub = fs.statSync(admittedSubPath);
+    const statDriftedSize = fs.statSync(driftedSizePath);
+    const statDriftedMtime = fs.statSync(driftedMtimePath);
+    const statOffline = fs.statSync(offlineFilePath);
 
-  const snapshot = provider.stashSnapshotProvider();
-  assert.equal(snapshot.data.findScenes.count, 2);
-  assert.equal(provider.diagnostics.totalConfiguredRoots, 3);
-  assert.equal(provider.diagnostics.limitedItemCount, 2);
-  assert.equal(provider.diagnostics.skippedReprobeCount, 1);
-  assert.deepEqual(probedPaths, ['M:/Mock/RootA/beta.mp4']);
+    const existingAdmissionsByPath = new Map([
+      [toPosix(admittedOkPath), { allowed: true, sizeBytes: statOk.size, mtimeMs: statOk.mtimeMs }],
+      [toPosix(admittedSubPath), { alreadyAdmitted: true, sizeBytes: statSub.size, mtimeMs: statSub.mtimeMs }],
+      [toPosix(zeroSizePath), { admitted: true, sizeBytes: 0 }],
+      [toPosix(missingPath), { admitted: true, sizeBytes: 2048 }],
+      [toPosix(driftedSizePath), { allowed: true, sizeBytes: statDriftedSize.size + 123, mtimeMs: statDriftedSize.mtimeMs }],
+      [toPosix(driftedMtimePath), { allowed: true, sizeBytes: statDriftedMtime.size, mtimeMs: statDriftedMtime.mtimeMs - 5000 }],
+      [toPosix(outOfWhitelistPath), { allowed: true, sizeBytes: 4096 }],
+      [toPosix(offlineFilePath), { allowed: true, sizeBytes: statOffline.size, mtimeMs: statOffline.mtimeMs }]
+    ]);
 
-  const [scene1, scene2] = snapshot.data.findScenes.scenes;
-  assert.equal(scene1.files[0].path, 'M:/Mock/RootA/alpha.mp4');
-  assert.equal(scene1.files[0].alreadyAdmitted, true);
-  assert.equal(scene2.files[0].path, 'M:/Mock/RootA/beta.mp4');
-  assert.equal(scene2.files[0].alreadyAdmitted, false);
+    const probedPaths = [];
+    const provider = createRealMediaTrialProvider({
+      config: {
+        enabled: true,
+        roots: [
+          { rootId: 'root-main', path: toPosix(mediaRoot), accessible: true },
+          { rootId: 'root-off', path: toPosix(offlineRoot), accessible: false }
+        ],
+        restrictedFiles: [
+          toPosix(admittedOkPath),
+          toPosix(admittedSubPath),
+          toPosix(unadmittedPath),
+          toPosix(zeroSizePath),
+          toPosix(missingPath),
+          toPosix(driftedSizePath),
+          toPosix(driftedMtimePath),
+          toPosix(offlineFilePath)
+        ]
+      },
+      existingAdmissionsByPath,
+      probeFn: (entry) => probedPaths.push(entry.path)
+    });
+
+    const snapshot = provider.stashSnapshotProvider();
+    assert.equal(snapshot.data.findScenes.count, 2);
+    assert.deepEqual(probedPaths, [toPosix(unadmittedPath)]);
+    assert.equal(provider.diagnostics.rejectedUnadmitted.length, 1);
+    assert.equal(provider.diagnostics.rejectedUnadmitted[0].path, toPosix(unadmittedPath));
+    assert.equal(provider.diagnostics.rejectedInvalidAttributes.length, 2);
+    assert.equal(provider.diagnostics.rejectedDrifted.length, 2);
+    assert.ok(provider.diagnostics.rejectedDrifted.every((d) => d.reason === 'ADMISSION_DRIFT_DETECTED'));
+
+    const [scene1, scene2] = snapshot.data.findScenes.scenes;
+    assert.equal(scene1.files[0].path, toPosix(admittedOkPath));
+    assert.equal(scene1.files[0].size, 4096);
+    assert.equal(scene1.files[0].duration, null);
+    assert.equal(scene1.files[0].identityStatus, IDENTITY_STATUS.UNRESOLVED);
+    assert.equal(scene1.files[0].logicalMediaKey, null);
+    assert.equal(scene2.files[0].path, toPosix(admittedSubPath));
+    assert.equal(scene2.files[0].size, 8192);
+    assert.equal(scene2.files[0].duration, null);
+
+    // listAllowedVideos containment
+    const allowedList = provider.listAllowedVideos();
+    assert.equal(allowedList.mediaRoot, toPosix(mediaRoot));
+    assert.equal(allowedList.count, 2);
+    assert.deepEqual(
+      allowedList.videos.map((v) => v.relPath),
+      ['admitted_ok.mp4', 'sub/admitted_sub.mp4']
+    );
+    assert.equal(allowedList.videos[0].sizeBytes, 4096);
+    assert.equal(allowedList.videos[1].fullPath, toPosix(admittedSubPath));
+
+    // isPathAllowed containment
+    assert.deepEqual(provider.isPathAllowed('admitted_ok.mp4'), {
+      allowed: true,
+      fullPath: toPosix(admittedOkPath),
+      scopedPath: 'admitted_ok.mp4'
+    });
+    assert.deepEqual(provider.isPathAllowed('sub/admitted_sub.mp4'), {
+      allowed: true,
+      fullPath: toPosix(admittedSubPath),
+      scopedPath: 'sub/admitted_sub.mp4'
+    });
+    assert.deepEqual(provider.isPathAllowed(toPosix(admittedSubPath)), {
+      allowed: true,
+      fullPath: toPosix(admittedSubPath),
+      scopedPath: 'sub/admitted_sub.mp4'
+    });
+    assert.equal(provider.isPathAllowed('unadmitted.mp4').allowed, false);
+    assert.equal(provider.isPathAllowed('zero_size.mp4').allowed, false);
+    assert.equal(provider.isPathAllowed('missing_file.mp4').allowed, false);
+    assert.equal(provider.isPathAllowed('drifted_size.mp4').allowed, false);
+    assert.equal(provider.isPathAllowed('drifted_mtime.mp4').allowed, false);
+    assert.equal(provider.isPathAllowed('not_in_restricted.mp4').allowed, false);
+    assert.equal(provider.isPathAllowed(toPosix(offlineFilePath)).allowed, false);
+    assert.equal(provider.isPathAllowed('../admitted_ok.mp4').allowed, false);
+  } finally {
+    cleanupDir(mediaRoot);
+    cleanupDir(offlineRoot);
+  }
 }
 
-// 5. Explicit restrictedFiles without readDirFn + no path-only permanent identity
+// 5. Verified strong identity only when explicitly provided; never path-only permanent identity
 {
   const provider = createRealMediaTrialProvider({
     config: {
@@ -171,6 +246,10 @@ assert.ok(REAL_MEDIA_REUSE_ASSESSMENT.stashGraphqlContract.includes(ADAPTER_STAT
         }
       ],
       maxTrialItems: 10
+    },
+    existingAdmissionsByPath: {
+      'M:/Mock/RootX/same_name_1.mp4': { allowed: true, sizeBytes: 1111 },
+      'M:/Mock/RootX/verified_2.mp4': { allowed: true, sizeBytes: 2222 }
     }
   });
 
@@ -210,6 +289,9 @@ assert.ok(REAL_MEDIA_REUSE_ASSESSMENT.stashGraphqlContract.includes(ADAPTER_STAT
         roots: [{ rootId: 'real-r1', path: 'M:/Mock/RealTrial', accessible: true }],
         restrictedFiles: [{ path: 'M:/Mock/RealTrial/sample.mp4', size: 4096, duration: 30 }],
         maxTrialItems: 5
+      },
+      existingAdmissionsByPath: {
+        'M:/Mock/RealTrial/sample.mp4': { allowed: true, sizeBytes: 4096 }
       }
     });
 
@@ -223,7 +305,6 @@ assert.ok(REAL_MEDIA_REUSE_ASSESSMENT.stashGraphqlContract.includes(ADAPTER_STAT
     const realAssetId = mappedReal.items[0].assetId;
     assert.ok(realAssetId.startsWith('stash:vreconder-real-media-trial:'));
 
-    // Record watch events only in realHistory
     realHistory.recordEvents([
       {
         eventId: 'evt-real-1',

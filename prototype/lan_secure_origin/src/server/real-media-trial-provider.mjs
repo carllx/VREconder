@@ -9,8 +9,7 @@ import { DEFAULT_PILOT_INSTANCE_ID } from './pilot-trial-catalog-provider.mjs';
 
 export const DEFAULT_REAL_MEDIA_TRIAL_INSTANCE_ID = 'vreconder-real-media-trial';
 export const REAL_MEDIA_TRIAL_CONFIG_FILENAME = 'real_media_trial_config.json';
-export const DEFAULT_MAX_TRIAL_ITEMS = 25;
-const DEFAULT_TRIAL_DURATION_SECONDS = 30.0;
+export const DEFAULT_MAX_TRIAL_ITEMS = 5;
 
 export const REAL_MEDIA_REUSE_ASSESSMENT = Object.freeze({
   sharedCatalogContract: 'transformCatalogRecords (src/catalog/catalog-snapshot-provider.mjs)',
@@ -178,6 +177,7 @@ export function createRealMediaTrialProvider({
   config = {},
   existingAdmissionsByPath = null,
   readDirFn = null,
+  statFn = null,
   probeFn = null,
   instanceId = DEFAULT_REAL_MEDIA_TRIAL_INSTANCE_ID
 } = {}) {
@@ -195,10 +195,44 @@ export function createRealMediaTrialProvider({
     totalConfiguredRoots: normalizedConfig.roots.length,
     skippedReprobeCount: 0,
     limitedItemCount: 0,
-    isolatedNamespace: cleanInstanceId
+    isolatedNamespace: cleanInstanceId,
+    rejectedUnadmitted: [],
+    rejectedInvalidAttributes: [],
+    rejectedDrifted: []
   };
 
-  function collectCandidates() {
+  function resolvePrimaryRoot() {
+    const accessibleRoot = normalizedConfig.roots.find((r) => r.accessible);
+    if (accessibleRoot) return accessibleRoot.path;
+    return normalizedConfig.roots.length > 0 ? normalizedConfig.roots[0].path : null;
+  }
+
+  function readCandidateStat(entry) {
+    let stat = null;
+    const hasCustomStat = typeof statFn === 'function';
+    try {
+      stat = hasCustomStat ? (statFn(entry.path, entry) || null) : fs.statSync(entry.path);
+    } catch {
+      stat = null;
+    }
+
+    if (stat && typeof stat === 'object') {
+      const rawSize = typeof stat.size === 'number' ? stat.size : stat.sizeBytes;
+      if (typeof rawSize !== 'number' || !Number.isFinite(rawSize) || rawSize <= 0) {
+        return { valid: false, reason: 'INVALID_ATTRIBUTES' };
+      }
+      const mtimeMs = Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : (Number.isFinite(entry.mtimeMs) ? entry.mtimeMs : null);
+      return { valid: true, size: rawSize, mtimeMs };
+    }
+
+    if (!hasCustomStat && typeof entry.size === 'number' && Number.isFinite(entry.size) && entry.size > 0) {
+      return { valid: true, size: entry.size, mtimeMs: Number.isFinite(entry.mtimeMs) ? entry.mtimeMs : null };
+    }
+
+    return { valid: false, reason: 'INVALID_ATTRIBUTES' };
+  }
+
+  function collectRawCandidates() {
     if (!normalizedConfig.enabled) return [];
     const restricted = normalizedConfig.restrictedFiles;
     const restrictedSet = new Set(restricted.map((r) => r.path.toLowerCase()));
@@ -228,28 +262,87 @@ export function createRealMediaTrialProvider({
     }
 
     candidates.sort((a, b) => a.path.localeCompare(b.path));
-    return candidates.slice(0, normalizedConfig.maxTrialItems);
+    return candidates;
+  }
+
+  function evaluateCandidates({ invokeProbe = false } = {}) {
+    const rawCandidates = collectRawCandidates();
+    const rejectedUnadmitted = [];
+    const rejectedInvalidAttributes = [];
+    const rejectedDrifted = [];
+    const admitted = [];
+    let skippedReprobeCount = 0;
+
+    for (const entry of rawCandidates) {
+      const statResult = readCandidateStat(entry);
+      if (!statResult.valid) {
+        rejectedInvalidAttributes.push({ path: entry.path, reason: 'INVALID_ATTRIBUTES' });
+        continue;
+      }
+
+      const record = getAdmissionRecord(existingAdmissionsByPath, entry.path);
+      if (!hasValidAdmissionEvidence(record)) {
+        if (invokeProbe && typeof probeFn === 'function') probeFn(entry);
+        rejectedUnadmitted.push({ path: entry.path, reason: 'UNADMITTED' });
+        continue;
+      }
+
+      const expectedSize = (typeof record.sizeBytes === 'number' && Number.isFinite(record.sizeBytes)) ? record.sizeBytes : null;
+      const expectedMtime = (typeof record.mtimeMs === 'number' && Number.isFinite(record.mtimeMs)) ? record.mtimeMs : null;
+      const sizeDrifted = expectedSize !== null && expectedSize !== statResult.size;
+      const mtimeDrifted = expectedMtime !== null && (statResult.mtimeMs === null || expectedMtime !== statResult.mtimeMs);
+      if (sizeDrifted || mtimeDrifted) {
+        rejectedDrifted.push({
+          path: entry.path,
+          reason: 'ADMISSION_DRIFT_DETECTED',
+          expectedSizeBytes: expectedSize,
+          actualSizeBytes: statResult.size,
+          expectedMtimeMs: expectedMtime,
+          actualMtimeMs: statResult.mtimeMs
+        });
+        continue;
+      }
+
+      skippedReprobeCount++;
+      const matchedRoot = resolveRootForPath(entry.path, normalizedConfig.roots);
+      const basename = path.posix.basename(entry.path);
+      const relPath = matchedRoot
+        ? entry.path.slice(matchedRoot.path.length + 1)
+        : basename;
+      const duration = (typeof entry.duration === 'number' && Number.isFinite(entry.duration) && entry.duration >= 0)
+        ? entry.duration : null;
+
+      admitted.push({
+        ...entry,
+        size: statResult.size,
+        mtimeMs: statResult.mtimeMs,
+        duration,
+        basename,
+        relPath,
+        rootId: matchedRoot ? matchedRoot.rootId : (entry.rootId || '__unlisted_root__'),
+        alreadyAdmitted: true
+      });
+    }
+
+    const limited = admitted.slice(0, normalizedConfig.maxTrialItems);
+    diagnostics.skippedReprobeCount = skippedReprobeCount;
+    diagnostics.limitedItemCount = limited.length;
+    diagnostics.rejectedUnadmitted = rejectedUnadmitted;
+    diagnostics.rejectedInvalidAttributes = rejectedInvalidAttributes;
+    diagnostics.rejectedDrifted = rejectedDrifted;
+    return limited;
   }
 
   function stashSnapshotProvider() {
-    const limited = collectCandidates();
-    let skippedReprobeCount = 0;
+    const limited = evaluateCandidates({ invokeProbe: true });
 
     const scenes = limited.map((entry, idx) => {
       const ordinal = idx + 1;
-      const alreadyAdmitted = hasValidAdmissionEvidence(getAdmissionRecord(existingAdmissionsByPath, entry.path));
-      if (alreadyAdmitted) skippedReprobeCount++;
-      else if (typeof probeFn === 'function') probeFn(entry);
-
       const identity = extractVerifiedStrongIdentity(entry);
-      const size = Number.isSafeInteger(entry.size) && entry.size >= 0 ? entry.size : 1024;
-      const duration = (typeof entry.duration === 'number' && Number.isFinite(entry.duration) && entry.duration >= 0)
-        ? entry.duration : DEFAULT_TRIAL_DURATION_SECONDS;
-      const basename = path.posix.basename(entry.path);
 
       return {
         id: `real-trial-scene-${ordinal}`,
-        title: path.posix.basename(basename, path.posix.extname(basename)),
+        title: path.posix.basename(entry.basename, path.posix.extname(entry.basename)),
         o_counter: 0,
         play_count: 0,
         play_duration: 0,
@@ -257,10 +350,10 @@ export function createRealMediaTrialProvider({
         files: [{
           id: `real-trial-file-${ordinal}`,
           path: entry.path,
-          basename,
-          size,
-          duration,
-          alreadyAdmitted,
+          basename: entry.basename,
+          size: entry.size,
+          duration: entry.duration,
+          alreadyAdmitted: true,
           identityStatus: identity.identityStatus,
           logicalMediaKey: identity.logicalMediaKey,
           fingerprints: Array.isArray(entry.fingerprints) ? entry.fingerprints : []
@@ -268,9 +361,47 @@ export function createRealMediaTrialProvider({
       };
     });
 
-    diagnostics.skippedReprobeCount = skippedReprobeCount;
-    diagnostics.limitedItemCount = scenes.length;
     return { data: { findScenes: { count: scenes.length, scenes } } };
+  }
+
+  function listAllowedVideos() {
+    const limited = evaluateCandidates({ invokeProbe: false });
+    const videos = limited.map((entry) => ({
+      name: entry.basename,
+      relPath: entry.relPath,
+      fullPath: entry.path,
+      sizeBytes: entry.size,
+      sizeGB: `${(entry.size / (1024 * 1024 * 1024)).toFixed(2)} GB`
+    }));
+    return { mediaRoot: resolvePrimaryRoot(), count: videos.length, videos };
+  }
+
+  function isPathAllowed(candidatePath) {
+    if (!normalizedConfig.enabled) return { allowed: false, reason: 'REAL_MEDIA_TRIAL_DISABLED' };
+    if (typeof candidatePath !== 'string' || candidatePath.trim() === '') return { allowed: false, reason: 'EMPTY_PATH' };
+
+    const normCandidate = normalizePathSlashes(candidatePath.split('?')[0]);
+    const segments = normCandidate.split('/').filter(Boolean);
+    if (segments.length === 0) return { allowed: false, reason: 'EMPTY_PATH' };
+    if (segments.some((seg) => seg === '..')) return { allowed: false, reason: 'PATH_TRAVERSAL_RISK' };
+
+    const limited = evaluateCandidates({ invokeProbe: false });
+    const candLower = normCandidate.toLowerCase();
+    const relCandLower = normCandidate.replace(/^\.\//, '').toLowerCase();
+
+    for (const entry of limited) {
+      if (entry.path.toLowerCase() === candLower || entry.relPath.toLowerCase() === relCandLower) {
+        return { allowed: true, fullPath: entry.path, scopedPath: entry.relPath };
+      }
+    }
+
+    if (!relCandLower.includes('/')) {
+      const matches = limited.filter((entry) => entry.basename.toLowerCase() === relCandLower);
+      if (matches.length === 1) return { allowed: true, fullPath: matches[0].path, scopedPath: matches[0].relPath };
+      if (matches.length > 1) return { allowed: false, reason: 'AMBIGUOUS_BASENAME' };
+    }
+
+    return { allowed: false, reason: 'NOT_IN_WHITELIST' };
   }
 
   function getCatalogSnapshot() {
@@ -292,5 +423,5 @@ export function createRealMediaTrialProvider({
     return transformCatalogRecords(observations, rootAvailability);
   }
 
-  return { stashSnapshotProvider, getCatalogSnapshot, rootAvailability, instanceId: cleanInstanceId, diagnostics };
+  return { stashSnapshotProvider, getCatalogSnapshot, listAllowedVideos, isPathAllowed, rootAvailability, instanceId: cleanInstanceId, diagnostics };
 }

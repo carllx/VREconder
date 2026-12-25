@@ -83,8 +83,8 @@ function buildQueueWithFavoriteModes(mapped, queueOptions = {}) {
   if (requestedMode === 'FAVORITES_FIRST') {
     const { maxItems, ...restOpts } = queueOptions;
     const q = buildQueueFromStashSnapshot(mapped, { ...restOpts, mode: 'UNWATCHED_FIRST' });
-    const favs = q.frozenItems.filter((item) => item.isFavorite === true);
-    const others = q.frozenItems.filter((item) => item.isFavorite !== true);
+    const favs = q.frozenItems.filter((item) => item.isDisliked !== true && item.isFavorite === true);
+    const others = q.frozenItems.filter((item) => item.isDisliked !== true && item.isFavorite !== true);
     let ordered = [...favs, ...others];
     if (typeof maxItems === 'number' && maxItems >= 0) {
       ordered = ordered.slice(0, maxItems);
@@ -234,9 +234,6 @@ export function createWatchHistoryServiceAdapter({
     if ((favVal !== undefined && typeof favVal !== 'boolean') || (disVal !== undefined && typeof disVal !== 'boolean')) {
       return { statusCode: 400, payload: auth.sanitize({ ok: false, error: 'INVALID_PREFERENCE_TYPE' }) };
     }
-    if (favVal === true && disVal === true) {
-      return { statusCode: 400, payload: auth.sanitize({ ok: false, error: 'AMBIGUOUS_PREFERENCE_UPDATE' }) };
-    }
     if (favVal !== undefined) preferenceStore.setFavorite(assetId, favVal);
     if (disVal !== undefined) preferenceStore.setDisliked(assetId, disVal);
     return { statusCode: 200, payload: auth.sanitize({ ok: true, preference: preferenceStore.getPreference(assetId) }) };
@@ -246,11 +243,14 @@ export function createWatchHistoryServiceAdapter({
     const transport = options?.transport ?? req?.transport;
     const auth = authService.authorizeRequest(req, { capability: CAPABILITY.PLAYBACK_READ_STREAM, transport });
     if (!auth.allowed) return { statusCode: auth.statusCode, payload: { error: auth.reason } };
+    const preferences = preferenceStore ? preferenceStore.listPreferences() : [];
+    const conflictsCount = preferences.filter((p) => p.hasConflict).length;
     return {
       statusCode: 200,
       payload: auth.sanitize({
         ok: true,
-        preferences: preferenceStore ? preferenceStore.listPreferences() : [],
+        conflictsCount,
+        preferences,
         byAssetId: preferenceStore ? preferenceStore.toExternalPreferencesByAssetId() : {}
       })
     };

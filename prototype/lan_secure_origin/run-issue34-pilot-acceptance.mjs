@@ -28,6 +28,7 @@ const PILOT_SUITES = [
   { id: 'pilot-prefs', file: 'prototype/lan_secure_origin/test-pilot-preferences.mjs' },
   { id: 'real-trial', file: 'prototype/lan_secure_origin/test-real-media-trial-provider.mjs' },
   { id: 'real-acc', file: 'prototype/lan_secure_origin/test-real-media-pilot-acceptance.mjs' },
+  { id: 'real-e2e', file: 'prototype/lan_secure_origin/test-real-media-e2e-launcher.mjs' },
   { id: 'pilot-queue', file: 'prototype/lan_secure_origin/test-pilot-queue-client.mjs' },
   { id: 'pilot-https', file: 'prototype/lan_secure_origin/test-pilot-https-pairing.mjs' },
   { id: 'pilot-trust', file: 'prototype/lan_secure_origin/test-pilot-https-trusted.mjs' },
