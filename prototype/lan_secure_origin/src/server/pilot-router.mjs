@@ -246,6 +246,11 @@ export function createPilotRouter(options = {}) {
 
   function authorizeLegacyRoute(req, res, pathname, isHttps) {
     if (!pilotEnabled) {
+      const { reqCtx } = buildRequestContext(req, isHttps);
+      if (!isStrictLoopbackAddress(reqCtx.remoteAddress)) {
+        sendJson(res, 403, { error: 'PILOT_DISABLED_LAN_DENIED' });
+        return { handled: true, allowed: false, auth: null };
+      }
       return { handled: false, allowed: true, auth: null };
     }
 

@@ -168,6 +168,29 @@ try {
       const ctrlRes = await request('https', srv.httpsPort, { path: '/controller.html' });
       assert.equal(ctrlRes.status, 200);
       assert.ok(ctrlRes.text.includes('<html') || ctrlRes.text.includes('<!DOCTYPE'));
+
+      // Non-loopback LAN requests must still be denied when Pilot is OFF (fail-closed LAN)
+      const srvLanCheck = await createVreconderServer({
+        host: '127.0.0.1',
+        httpPort: 0,
+        httpsPort: 0,
+        mediaRoot: env.mediaDir,
+        dataDir: env.dataDir,
+        certsDir: env.certsDir,
+        disableHeartbeat: true,
+        quiet: true,
+        pilot: { enabled: false, enableTestHeaders: true }
+      });
+      try {
+        const lanHeaders = { 'x-test-remote-addr': '192.168.1.50' };
+        for (const p of ['/api/videos', '/video?path=synthetic-pilot-clip.mp4', '/controller.html']) {
+          const denied = await request('https', srvLanCheck.httpsPort, { path: p, headers: lanHeaders });
+          assert.equal(denied.status, 403, `Expected 403 for LAN ${p} when Pilot OFF`);
+          assert.equal(denied.json?.error, 'PILOT_DISABLED_LAN_DENIED');
+        }
+      } finally {
+        await srvLanCheck.close();
+      }
     } finally {
       await srv.close();
     }
