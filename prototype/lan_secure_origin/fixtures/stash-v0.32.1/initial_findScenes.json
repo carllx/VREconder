@@ -1,0 +1,359 @@
+{
+  "findScenes": {
+    "count": 7,
+    "duration": 15,
+    "filesize": 32753,
+    "scenes": [
+      {
+        "id": "1",
+        "title": "",
+        "code": "",
+        "date": null,
+        "production_date": null,
+        "rating100": null,
+        "organized": false,
+        "o_counter": 0,
+        "created_at": "2026-12-25T18:29:59+08:00",
+        "updated_at": "2026-12-25T18:29:59+08:00",
+        "last_played_at": null,
+        "resume_time": 0,
+        "play_duration": 0,
+        "play_count": 0,
+        "play_history": [],
+        "custom_fields": {},
+        "tags": [],
+        "groups": [],
+        "files": [
+          {
+            "id": "1",
+            "path": "<EXP_ROOT>\\media_root_a\\nested\\t4_nested.mp4",
+            "basename": "t4_nested.mp4",
+            "size": 5044,
+            "duration": 2,
+            "width": 320,
+            "height": 240,
+            "format": "mp4",
+            "video_codec": "h264",
+            "audio_codec": "aac",
+            "frame_rate": 25,
+            "bit_rate": 20176,
+            "mod_time": "2026-12-25T18:28:53+08:00",
+            "created_at": "2026-12-25T18:29:59+08:00",
+            "updated_at": "2026-12-25T18:29:59+08:00",
+            "fingerprints": [
+              {
+                "type": "oshash",
+                "value": "650e4b9c54de2d6b"
+              }
+            ],
+            "parent_folder": {
+              "id": "3",
+              "path": "<EXP_ROOT>\\media_root_a\\nested",
+              "basename": "nested"
+            }
+          }
+        ]
+      },
+      {
+        "id": "2",
+        "title": "",
+        "code": "",
+        "date": null,
+        "production_date": null,
+        "rating100": null,
+        "organized": false,
+        "o_counter": 0,
+        "created_at": "2026-12-25T18:29:59+08:00",
+        "updated_at": "2026-12-25T18:29:59+08:00",
+        "last_played_at": null,
+        "resume_time": 0,
+        "play_duration": 0,
+        "play_count": 0,
+        "play_history": [],
+        "custom_fields": {},
+        "tags": [],
+        "groups": [],
+        "files": [
+          {
+            "id": "2",
+            "path": "<EXP_ROOT>\\media_root_a\\t1_single.mp4",
+            "basename": "t1_single.mp4",
+            "size": 5044,
+            "duration": 2,
+            "width": 320,
+            "height": 240,
+            "format": "mp4",
+            "video_codec": "h264",
+            "audio_codec": "aac",
+            "frame_rate": 25,
+            "bit_rate": 20176,
+            "mod_time": "2026-12-25T18:28:50+08:00",
+            "created_at": "2026-12-25T18:29:59+08:00",
+            "updated_at": "2026-12-25T18:29:59+08:00",
+            "fingerprints": [
+              {
+                "type": "oshash",
+                "value": "02ee27b3f2be0983"
+              }
+            ],
+            "parent_folder": {
+              "id": "1",
+              "path": "<EXP_ROOT>\\media_root_a",
+              "basename": "media_root_a"
+            }
+          }
+        ]
+      },
+      {
+        "id": "3",
+        "title": "",
+        "code": "",
+        "date": null,
+        "production_date": null,
+        "rating100": null,
+        "organized": false,
+        "o_counter": 0,
+        "created_at": "2026-12-25T18:29:59+08:00",
+        "updated_at": "2026-12-25T18:29:59+08:00",
+        "last_played_at": null,
+        "resume_time": 0,
+        "play_duration": 0,
+        "play_count": 0,
+        "play_history": [],
+        "custom_fields": {},
+        "tags": [],
+        "groups": [],
+        "files": [
+          {
+            "id": "3",
+            "path": "<EXP_ROOT>\\media_root_a\\t2_part1.mp4",
+            "basename": "t2_part1.mp4",
+            "size": 5044,
+            "duration": 2,
+            "width": 320,
+            "height": 240,
+            "format": "mp4",
+            "video_codec": "h264",
+            "audio_codec": "aac",
+            "frame_rate": 25,
+            "bit_rate": 20176,
+            "mod_time": "2026-12-25T18:28:51+08:00",
+            "created_at": "2026-12-25T18:29:59+08:00",
+            "updated_at": "2026-12-25T18:29:59+08:00",
+            "fingerprints": [
+              {
+                "type": "oshash",
+                "value": "b559b135a5299305"
+              }
+            ],
+            "parent_folder": {
+              "id": "1",
+              "path": "<EXP_ROOT>\\media_root_a",
+              "basename": "media_root_a"
+            }
+          }
+        ]
+      },
+      {
+        "id": "4",
+        "title": "",
+        "code": "",
+        "date": null,
+        "production_date": null,
+        "rating100": null,
+        "organized": false,
+        "o_counter": 0,
+        "created_at": "2026-12-25T18:29:59+08:00",
+        "updated_at": "2026-12-25T18:29:59+08:00",
+        "last_played_at": null,
+        "resume_time": 0,
+        "play_duration": 0,
+        "play_count": 0,
+        "play_history": [],
+        "custom_fields": {},
+        "tags": [],
+        "groups": [],
+        "files": [
+          {
+            "id": "4",
+            "path": "<EXP_ROOT>\\media_root_a\\t2_part2.mp4",
+            "basename": "t2_part2.mp4",
+            "size": 6461,
+            "duration": 3,
+            "width": 320,
+            "height": 240,
+            "format": "mp4",
+            "video_codec": "h264",
+            "audio_codec": "aac",
+            "frame_rate": 25,
+            "bit_rate": 17229,
+            "mod_time": "2026-12-25T18:28:51+08:00",
+            "created_at": "2026-12-25T18:29:59+08:00",
+            "updated_at": "2026-12-25T18:29:59+08:00",
+            "fingerprints": [
+              {
+                "type": "oshash",
+                "value": "17b58926214a8177"
+              }
+            ],
+            "parent_folder": {
+              "id": "1",
+              "path": "<EXP_ROOT>\\media_root_a",
+              "basename": "media_root_a"
+            }
+          }
+        ]
+      },
+      {
+        "id": "5",
+        "title": "",
+        "code": "",
+        "date": null,
+        "production_date": null,
+        "rating100": null,
+        "organized": false,
+        "o_counter": 0,
+        "created_at": "2026-12-25T18:29:59+08:00",
+        "updated_at": "2026-12-25T18:29:59+08:00",
+        "last_played_at": null,
+        "resume_time": 0,
+        "play_duration": 0,
+        "play_count": 0,
+        "play_history": [],
+        "custom_fields": {},
+        "tags": [],
+        "groups": [],
+        "files": [
+          {
+            "id": "5",
+            "path": "<EXP_ROOT>\\media_root_a\\t3_same_name_size.mp4",
+            "basename": "t3_same_name_size.mp4",
+            "size": 3061,
+            "duration": 2,
+            "width": 320,
+            "height": 240,
+            "format": "mp4",
+            "video_codec": "h264",
+            "audio_codec": "",
+            "frame_rate": 25,
+            "bit_rate": 12244,
+            "mod_time": "2026-12-25T18:28:54+08:00",
+            "created_at": "2026-12-25T18:29:59+08:00",
+            "updated_at": "2026-12-25T18:29:59+08:00",
+            "fingerprints": [
+              {
+                "type": "oshash",
+                "value": "05fb93969fbf64ad"
+              }
+            ],
+            "parent_folder": {
+              "id": "1",
+              "path": "<EXP_ROOT>\\media_root_a",
+              "basename": "media_root_a"
+            }
+          }
+        ]
+      },
+      {
+        "id": "6",
+        "title": "",
+        "code": "",
+        "date": null,
+        "production_date": null,
+        "rating100": null,
+        "organized": false,
+        "o_counter": 0,
+        "created_at": "2026-12-25T18:30:00+08:00",
+        "updated_at": "2026-12-25T18:30:00+08:00",
+        "last_played_at": null,
+        "resume_time": 0,
+        "play_duration": 0,
+        "play_count": 0,
+        "play_history": [],
+        "custom_fields": {},
+        "tags": [],
+        "groups": [],
+        "files": [
+          {
+            "id": "6",
+            "path": "<EXP_ROOT>\\media_root_b\\t3_same_name_size.mp4",
+            "basename": "t3_same_name_size.mp4",
+            "size": 3061,
+            "duration": 2,
+            "width": 320,
+            "height": 240,
+            "format": "mp4",
+            "video_codec": "h264",
+            "audio_codec": "",
+            "frame_rate": 25,
+            "bit_rate": 12244,
+            "mod_time": "2026-12-25T18:28:54+08:00",
+            "created_at": "2026-12-25T18:29:59+08:00",
+            "updated_at": "2026-12-25T18:29:59+08:00",
+            "fingerprints": [
+              {
+                "type": "oshash",
+                "value": "ff98bdc8889e8e35"
+              }
+            ],
+            "parent_folder": {
+              "id": "4",
+              "path": "<EXP_ROOT>\\media_root_b",
+              "basename": "media_root_b"
+            }
+          }
+        ]
+      },
+      {
+        "id": "7",
+        "title": "",
+        "code": "",
+        "date": null,
+        "production_date": null,
+        "rating100": null,
+        "organized": false,
+        "o_counter": 0,
+        "created_at": "2026-12-25T18:30:00+08:00",
+        "updated_at": "2026-12-25T18:30:00+08:00",
+        "last_played_at": null,
+        "resume_time": 0,
+        "play_duration": 0,
+        "play_count": 0,
+        "play_history": [],
+        "custom_fields": {},
+        "tags": [],
+        "groups": [],
+        "files": [
+          {
+            "id": "7",
+            "path": "<EXP_ROOT>\\media_root_b\\t9_move_test.mp4",
+            "basename": "t9_move_test.mp4",
+            "size": 5038,
+            "duration": 2,
+            "width": 320,
+            "height": 240,
+            "format": "mp4",
+            "video_codec": "h264",
+            "audio_codec": "aac",
+            "frame_rate": 25,
+            "bit_rate": 20152,
+            "mod_time": "2026-12-25T18:28:53+08:00",
+            "created_at": "2026-12-25T18:30:00+08:00",
+            "updated_at": "2026-12-25T18:30:00+08:00",
+            "fingerprints": [
+              {
+                "type": "oshash",
+                "value": "980eb201596d7494"
+              }
+            ],
+            "parent_folder": {
+              "id": "4",
+              "path": "<EXP_ROOT>\\media_root_b",
+              "basename": "media_root_b"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

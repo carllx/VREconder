@@ -1,0 +1,37 @@
+{
+  "findFolders": {
+    "count": 4,
+    "folders": [
+      {
+        "id": "1",
+        "path": "<EXP_ROOT>\\media_root_a",
+        "basename": "media_root_a",
+        "parent_folder": null
+      },
+      {
+        "id": "4",
+        "path": "<EXP_ROOT>\\media_root_b",
+        "basename": "media_root_b",
+        "parent_folder": null
+      },
+      {
+        "id": "2",
+        "path": "<EXP_ROOT>\\media_root_a\\moved_sub",
+        "basename": "moved_sub",
+        "parent_folder": {
+          "id": "1",
+          "path": "<EXP_ROOT>\\media_root_a"
+        }
+      },
+      {
+        "id": "3",
+        "path": "<EXP_ROOT>\\media_root_a\\nested",
+        "basename": "nested",
+        "parent_folder": {
+          "id": "1",
+          "path": "<EXP_ROOT>\\media_root_a"
+        }
+      }
+    ]
+  }
+}
