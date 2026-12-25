@@ -9,6 +9,7 @@ import { createVreconderServer } from './server.mjs';
 import { ensureCertificates, getLocalIPs } from './src/server/cert-helper.mjs';
 import { createPilotSyntheticCatalogProvider } from './src/server/pilot-trial-catalog-provider.mjs';
 import { createRealMediaTrialStore, createRealMediaTrialProvider } from './src/server/real-media-trial-provider.mjs';
+import { importReadOnlyAdmissions } from './src/server/real-media-admission-importer.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -59,18 +60,8 @@ export function checkFfmpegAvailable() {
 }
 
 const SYNTHETIC_FIXTURE_SPECS = [
-  {
-    name: 'synth_a_warm_v2.mp4',
-    label: 'CLIP A  WARM',
-    accent: 'orange',
-    colorBalance: 'rs=0.55:gs=0.18:bs=-0.50:rm=0.45:gm=0.12:bm=-0.45:rh=0.35:gh=0.08:bh=-0.35'
-  },
-  {
-    name: 'synth_b_cool_v2.mp4',
-    label: 'CLIP B  COOL',
-    accent: 'cyan',
-    colorBalance: 'rs=-0.50:gs=0.12:bs=0.55:rm=-0.45:gm=0.08:bm=0.45:rh=-0.35:gh=0.05:bh=0.35'
-  }
+  { name: 'synth_a_warm_v2.mp4', label: 'CLIP A  WARM', accent: 'orange', colorBalance: 'rs=0.55:gs=0.18:bs=-0.50:rm=0.45:gm=0.12:bm=-0.45:rh=0.35:gh=0.08:bh=-0.35' },
+  { name: 'synth_b_cool_v2.mp4', label: 'CLIP B  COOL', accent: 'cyan', colorBalance: 'rs=-0.50:gs=0.12:bs=0.55:rm=-0.45:gm=0.08:bm=0.45:rh=-0.35:gh=0.05:bh=0.35' }
 ];
 const LEGACY_SYNTHETIC_FILENAMES = ['synth_alpha.mp4', 'synth_beta.mp4'];
 
@@ -175,23 +166,13 @@ function sanitizeCheckResult(preflight) {
     checks: {
       ports: preflight.checks.ports,
       ffmpeg: preflight.checks.ffmpeg,
-      certs: {
-        ok: preflight.checks.certs.ok,
-        files: preflight.checks.certs.files || [],
-        error: preflight.checks.certs.error || null
-      },
+      certs: { ok: preflight.checks.certs.ok, files: preflight.checks.certs.files || [], error: preflight.checks.certs.error || null },
       syntheticMedia: {
         ok: preflight.checks.syntheticMedia.ok,
-        fixtures: (preflight.checks.syntheticMedia.fixtures || []).map((f) => ({
-          name: f.name,
-          sizeBytes: f.sizeBytes
-        })),
+        fixtures: (preflight.checks.syntheticMedia.fixtures || []).map((f) => ({ name: f.name, sizeBytes: f.sizeBytes })),
         error: preflight.checks.syntheticMedia.error || null
       },
-      storage: {
-        ok: preflight.checks.storage.ok,
-        error: preflight.checks.storage.error || null
-      }
+      storage: { ok: preflight.checks.storage.ok, error: preflight.checks.storage.error || null }
     },
     lanPreview: preflight.lanPreview
   };
@@ -325,7 +306,7 @@ export async function startIsolatedPilot(options = {}) {
     if (Array.isArray(options.realFiles)) patch.restrictedFiles = options.realFiles;
     if (options.maxTrialItems !== undefined) patch.maxTrialItems = options.maxTrialItems;
     else if (!fs.existsSync(trialStore.configPath)) patch.maxTrialItems = 5;
-    const trialConfig = trialStore.updateConfig(patch);
+    let trialConfig = trialStore.updateConfig(patch);
 
     const admissionsPath = path.join(pilotStorageDir, 'real_media_admissions.json');
     let existingAdmissionsByPath = options.existingAdmissionsByPath || null;
@@ -333,10 +314,39 @@ export async function startIsolatedPilot(options = {}) {
       fs.mkdirSync(pilotStorageDir, { recursive: true });
       const serializable = existingAdmissionsByPath instanceof Map ? Object.fromEntries(existingAdmissionsByPath) : existingAdmissionsByPath;
       fs.writeFileSync(admissionsPath, JSON.stringify(serializable, null, 2), 'utf8');
+    } else if (!fs.existsSync(admissionsPath) || options.admissionCachePath) {
+      const imported = importReadOnlyAdmissions({
+        admissionCachePath: options.admissionCachePath,
+        healthRegistryPath: options.healthRegistryPath,
+        provisionalAdmissionsPath: options.provisionalAdmissionsPath,
+        allowedRoots: trialConfig.roots.map((r) => r.path)
+      });
+      if (Object.keys(imported.admissionsByPath).length > 0) {
+        for (const rec of Object.values(imported.admissionsByPath)) {
+          try {
+            const st = fs.statSync(rec.canonicalPath || rec.path);
+            if (st.size === rec.sizeBytes && Math.floor(st.mtimeMs) === Math.floor(rec.mtimeMs)) rec.mtimeMs = st.mtimeMs;
+          } catch {}
+        }
+        existingAdmissionsByPath = imported.admissionsByPath;
+        fs.mkdirSync(pilotStorageDir, { recursive: true });
+        fs.writeFileSync(admissionsPath, JSON.stringify(existingAdmissionsByPath, null, 2), 'utf8');
+        const importedList = Object.values(imported.entriesByPath);
+        const nextFiles = (Array.isArray(options.realFiles) || trialConfig.restrictedFiles.length > 0)
+          ? trialConfig.restrictedFiles.map((f) => {
+              const m = imported.entriesByPath[f.path] || importedList.find((e) => e.path.toLowerCase() === f.path.toLowerCase());
+              return m ? { ...f, duration: f.duration ?? m.durationSeconds, durationSeconds: m.durationSeconds, fingerprintId: f.fingerprintId ?? m.fingerprintId } : f;
+            })
+          : importedList.map((e) => ({
+              path: e.path, duration: e.durationSeconds, durationSeconds: e.durationSeconds,
+              size: e.sizeBytes, mtimeMs: e.mtimeMs, fingerprintId: e.fingerprintId
+            }));
+        trialConfig = trialStore.updateConfig({ restrictedFiles: nextFiles });
+      }
     } else if (fs.existsSync(admissionsPath)) {
       try { existingAdmissionsByPath = JSON.parse(fs.readFileSync(admissionsPath, 'utf8')); } catch {}
     }
-    realMediaProvider = createRealMediaTrialProvider({ config: trialConfig, existingAdmissionsByPath });
+    realMediaProvider = createRealMediaTrialProvider({ config: trialConfig, storageDir: pilotStorageDir, existingAdmissionsByPath });
     catalogProvider = realMediaProvider;
   } else if (!legacy) {
     catalogProvider = createPilotSyntheticCatalogProvider({ mediaDir: paths.mediaDir });
@@ -365,17 +375,9 @@ export async function startIsolatedPilot(options = {}) {
   });
 
   const pidRecord = {
-    pid: process.pid,
-    host: server.host,
-    httpPort: server.httpPort,
-    httpsPort: server.httpsPort,
-    legacy,
-    realMedia,
-    pilotEnabled: !legacy,
-    pilotDir: paths.pilotDir,
-    certsDir: paths.certsDir,
-    mediaDir: paths.mediaDir,
-    storageDir: pilotStorageDir,
+    pid: process.pid, host: server.host, httpPort: server.httpPort, httpsPort: server.httpsPort,
+    legacy, realMedia, pilotEnabled: !legacy, pilotDir: paths.pilotDir,
+    certsDir: paths.certsDir, mediaDir: paths.mediaDir, storageDir: pilotStorageDir,
     startedAt: new Date().toISOString()
   };
 
@@ -383,17 +385,10 @@ export async function startIsolatedPilot(options = {}) {
   activeInProcessServers.set(paths.pilotDir, server);
 
   return {
-    host: server.host,
-    httpPort: server.httpPort,
-    httpsPort: server.httpsPort,
-    legacy,
-    pilotEnabled: !legacy,
-    pilotDir: paths.pilotDir,
-    pidFile: paths.pidFile,
-    diagnosticsFile: paths.diagnosticsFile,
-    preflight,
-    server,
-    stop: () => stopIsolatedPilot({ pilotDir: paths.pilotDir })
+    host: server.host, httpPort: server.httpPort, httpsPort: server.httpsPort,
+    legacy, pilotEnabled: !legacy, pilotDir: paths.pilotDir,
+    pidFile: paths.pidFile, diagnosticsFile: paths.diagnosticsFile,
+    preflight, server, stop: () => stopIsolatedPilot({ pilotDir: paths.pilotDir })
   };
 }
 
@@ -496,27 +491,31 @@ export async function getIsolatedPilotStatus(options = {}) {
 function parseCliArgs(argv) {
   const flags = {
     start: false, stop: false, status: false, prepareOnly: false, lanPreview: false,
-    legacy: false, lan: false, json: false, realMedia: false,
-    pilotDir: undefined, httpPort: undefined, httpsPort: undefined,
-    realRoots: undefined, realFiles: undefined, maxTrialItems: undefined
+    legacy: false, lan: false, json: false, realMedia: false
   };
+  const boolFlags = {
+    '--start': 'start', '--stop': 'stop', '--status': 'status',
+    '--prepare-only': 'prepareOnly', '--lan-preview': 'lanPreview',
+    '--legacy': 'legacy', '--lan': 'lan', '--json': 'json', '--real-media': 'realMedia'
+  };
+  const valFlags = {
+    '--pilot-dir': 'pilotDir', '--http-port': 'httpPort', '--https-port': 'httpsPort',
+    '--real-roots': 'realRoots', '--real-files': 'realFiles', '--max-trial-items': 'maxTrialItems',
+    '--admission-cache': 'admissionCachePath', '--health-registry': 'healthRegistryPath',
+    '--provisional-admissions': 'provisionalAdmissionsPath'
+  };
+  const intKeys = new Set(['httpPort', 'httpsPort', 'maxTrialItems']);
+  const csvKeys = new Set(['realRoots', 'realFiles']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--start') flags.start = true;
-    else if (arg === '--stop') flags.stop = true;
-    else if (arg === '--status') flags.status = true;
-    else if (arg === '--prepare-only') flags.prepareOnly = true;
-    else if (arg === '--lan-preview') flags.lanPreview = true;
-    else if (arg === '--legacy') flags.legacy = true;
-    else if (arg === '--lan') flags.lan = true;
-    else if (arg === '--json') flags.json = true;
-    else if (arg === '--real-media') flags.realMedia = true;
-    else if (arg === '--pilot-dir' && argv[i + 1]) flags.pilotDir = argv[++i];
-    else if (arg === '--http-port' && argv[i + 1]) flags.httpPort = Number.parseInt(argv[++i], 10);
-    else if (arg === '--https-port' && argv[i + 1]) flags.httpsPort = Number.parseInt(argv[++i], 10);
-    else if (arg === '--real-roots' && argv[i + 1]) flags.realRoots = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
-    else if (arg === '--real-files' && argv[i + 1]) flags.realFiles = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
-    else if (arg === '--max-trial-items' && argv[i + 1]) flags.maxTrialItems = Number.parseInt(argv[++i], 10);
+    if (boolFlags[arg]) flags[boolFlags[arg]] = true;
+    else if (valFlags[arg] && argv[i + 1] !== undefined) {
+      const key = valFlags[arg];
+      const raw = argv[++i];
+      if (intKeys.has(key)) flags[key] = Number.parseInt(raw, 10);
+      else if (csvKeys.has(key)) flags[key] = raw.split(',').map((s) => s.trim()).filter(Boolean);
+      else flags[key] = raw;
+    }
   }
   return flags;
 }
@@ -532,7 +531,10 @@ async function runCli(argv) {
     realMedia: flags.realMedia,
     realRoots: flags.realRoots,
     realFiles: flags.realFiles,
-    maxTrialItems: Number.isFinite(flags.maxTrialItems) ? flags.maxTrialItems : undefined
+    maxTrialItems: Number.isFinite(flags.maxTrialItems) ? flags.maxTrialItems : undefined,
+    admissionCachePath: flags.admissionCachePath,
+    healthRegistryPath: flags.healthRegistryPath,
+    provisionalAdmissionsPath: flags.provisionalAdmissionsPath
   };
 
   if (flags.stop) {

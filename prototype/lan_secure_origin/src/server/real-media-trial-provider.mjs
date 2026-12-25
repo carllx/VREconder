@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -9,6 +10,7 @@ import { DEFAULT_PILOT_INSTANCE_ID } from './pilot-trial-catalog-provider.mjs';
 
 export const DEFAULT_REAL_MEDIA_TRIAL_INSTANCE_ID = 'vreconder-real-media-trial';
 export const REAL_MEDIA_TRIAL_CONFIG_FILENAME = 'real_media_trial_config.json';
+export const REAL_MEDIA_ASSET_REGISTRY_FILENAME = 'real_media_asset_registry.json';
 export const DEFAULT_MAX_TRIAL_ITEMS = 5;
 
 export const REAL_MEDIA_REUSE_ASSESSMENT = Object.freeze({
@@ -162,11 +164,115 @@ function buildRootAvailability(roots) {
   return rootAvailability;
 }
 
-function extractVerifiedStrongIdentity(entry) {
-  if (entry && entry.identityStatus === IDENTITY_STATUS.RESOLVED && typeof entry.verifiedStrongIdentity === 'string' && entry.verifiedStrongIdentity.trim() !== '') {
-    return { identityStatus: IDENTITY_STATUS.RESOLVED, logicalMediaKey: entry.verifiedStrongIdentity.trim() };
+function nonEmptyString(value) {
+  return (typeof value === 'string' && value.trim() !== '') ? value.trim() : null;
+}
+
+function sha256Hex(input) {
+  return crypto.createHash('sha256').update(input).digest('hex');
+}
+
+function readFingerprintId(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  const fpId = nonEmptyString(obj.fingerprintId);
+  if (fpId) return fpId;
+  const oshash = nonEmptyString(obj.oshash);
+  if (oshash) return `oshash:${oshash}`;
+  if (Array.isArray(obj.fingerprints)) {
+    const parts = obj.fingerprints
+      .filter((f) => f && typeof f === 'object' && nonEmptyString(f.value))
+      .map((f) => `${nonEmptyString(f.type) || 'fp'}:${f.value.trim()}`)
+      .sort();
+    if (parts.length > 0) return parts.join('|');
   }
-  return { identityStatus: IDENTITY_STATUS.UNRESOLVED, logicalMediaKey: null };
+  return null;
+}
+
+function createAssetRegistry({ storageDir, instanceId }) {
+  const entries = new Map();
+  let registryPath = null;
+  let resolvedDir = null;
+
+  if (storageDir !== undefined && storageDir !== null) {
+    if (typeof storageDir !== 'string' || storageDir.trim() === '') {
+      throw new TypeError('storageDir must be a non-empty string when provided');
+    }
+    resolvedDir = path.resolve(storageDir);
+    registryPath = path.join(resolvedDir, REAL_MEDIA_ASSET_REGISTRY_FILENAME);
+    if (fs.existsSync(registryPath)) {
+      const parsed = JSON.parse(fs.readFileSync(registryPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && parsed.assets && typeof parsed.assets === 'object') {
+        for (const [key, rec] of Object.entries(parsed.assets)) {
+          if (rec && typeof rec === 'object' && nonEmptyString(rec.fileId) && nonEmptyString(rec.sceneId)) {
+            entries.set(key, rec);
+          }
+        }
+      }
+    }
+  }
+
+  function flush() {
+    if (!registryPath) return;
+    fs.mkdirSync(resolvedDir, { recursive: true });
+    const assets = {};
+    for (const key of Array.from(entries.keys()).sort((a, b) => a.localeCompare(b))) {
+      assets[key] = entries.get(key);
+    }
+    const tmpPath = `${registryPath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, instanceId, assets }, null, 2), 'utf8');
+    fs.renameSync(tmpPath, registryPath);
+  }
+
+  function resolveAndRecord(entry, record, statResult) {
+    const normPath = normalizePathSlashes(entry.path);
+    const fingerprintId = readFingerprintId(entry) || readFingerprintId(record) || null;
+    const verifiedAssetId = nonEmptyString(entry?.verifiedAssetId) || nonEmptyString(record?.verifiedAssetId);
+    const entryResolved = entry?.identityStatus === IDENTITY_STATUS.RESOLVED
+      ? (nonEmptyString(entry.logicalMediaKey) || nonEmptyString(entry.verifiedStrongIdentity))
+      : null;
+    const recordResolved = record?.identityStatus === IDENTITY_STATUS.RESOLVED
+      ? (nonEmptyString(record.logicalMediaKey) || nonEmptyString(record.verifiedStrongIdentity))
+      : null;
+    const resolvedLogicalKey = entryResolved || recordResolved;
+
+    let registryKey;
+    let fileId;
+    let sceneId;
+    let identityStatus = IDENTITY_STATUS.UNRESOLVED;
+    let logicalMediaKey = null;
+
+    if (verifiedAssetId || resolvedLogicalKey) {
+      identityStatus = resolvedLogicalKey ? IDENTITY_STATUS.RESOLVED : IDENTITY_STATUS.UNRESOLVED;
+      logicalMediaKey = resolvedLogicalKey || null;
+      registryKey = verifiedAssetId ? `verified:${verifiedAssetId}` : `resolved:${logicalMediaKey}`;
+      const existing = entries.get(registryKey);
+      fileId = existing?.fileId || verifiedAssetId || `rm-resolved-${sha256Hex(`${instanceId}\0${logicalMediaKey}`).slice(0, 16)}`;
+      sceneId = existing?.sceneId || `rm-scene-${sha256Hex(fileId).slice(0, 16)}`;
+    } else {
+      const digest = sha256Hex(JSON.stringify([
+        instanceId,
+        normPath,
+        statResult.size,
+        statResult.mtimeMs ?? null,
+        fingerprintId
+      ])).slice(0, 16);
+      registryKey = `obs:${digest}`;
+      const existing = entries.get(registryKey);
+      fileId = existing?.fileId || `rm-file-${digest}`;
+      sceneId = existing?.sceneId || `rm-scene-${digest}`;
+    }
+
+    const nextRecord = {
+      fileId, sceneId, path: normPath, size: statResult.size, mtimeMs: statResult.mtimeMs ?? null,
+      fingerprintId, identityStatus, logicalMediaKey
+    };
+    const prev = entries.get(registryKey);
+    const changed = !prev || Object.keys(nextRecord).some((k) => prev[k] !== nextRecord[k]);
+    if (changed) entries.set(registryKey, nextRecord);
+    return { ...nextRecord, changed };
+  }
+
+  return { registryPath, resolveAndRecord, flush };
 }
 
 /**
@@ -175,11 +281,13 @@ function extractVerifiedStrongIdentity(entry) {
  */
 export function createRealMediaTrialProvider({
   config = {},
+  storageDir = null,
   existingAdmissionsByPath = null,
   readDirFn = null,
   statFn = null,
   probeFn = null,
-  instanceId = DEFAULT_REAL_MEDIA_TRIAL_INSTANCE_ID
+  instanceId = DEFAULT_REAL_MEDIA_TRIAL_INSTANCE_ID,
+  allowMissingDuration = false
 } = {}) {
   if (typeof instanceId !== 'string' || instanceId.trim() === '') {
     throw new TypeError('createRealMediaTrialProvider requires a non-empty instanceId');
@@ -189,6 +297,7 @@ export function createRealMediaTrialProvider({
     throw new Error(`instanceId must be isolated from ${DEFAULT_PILOT_INSTANCE_ID}`);
   }
 
+  const registry = createAssetRegistry({ storageDir, instanceId: cleanInstanceId });
   const normalizedConfig = normalizeRealMediaTrialConfig(config);
   const rootAvailability = buildRootAvailability(normalizedConfig.roots);
   const diagnostics = {
@@ -272,6 +381,7 @@ export function createRealMediaTrialProvider({
     const rejectedDrifted = [];
     const admitted = [];
     let skippedReprobeCount = 0;
+    let registryDirty = false;
 
     for (const entry of rawCandidates) {
       const statResult = readCandidateStat(entry);
@@ -293,12 +403,9 @@ export function createRealMediaTrialProvider({
       const mtimeDrifted = expectedMtime !== null && (statResult.mtimeMs === null || expectedMtime !== statResult.mtimeMs);
       if (sizeDrifted || mtimeDrifted) {
         rejectedDrifted.push({
-          path: entry.path,
-          reason: 'ADMISSION_DRIFT_DETECTED',
-          expectedSizeBytes: expectedSize,
-          actualSizeBytes: statResult.size,
-          expectedMtimeMs: expectedMtime,
-          actualMtimeMs: statResult.mtimeMs
+          path: entry.path, reason: 'ADMISSION_DRIFT_DETECTED',
+          expectedSizeBytes: expectedSize, actualSizeBytes: statResult.size,
+          expectedMtimeMs: expectedMtime, actualMtimeMs: statResult.mtimeMs
         });
         continue;
       }
@@ -309,8 +416,15 @@ export function createRealMediaTrialProvider({
       const relPath = matchedRoot
         ? entry.path.slice(matchedRoot.path.length + 1)
         : basename;
-      const duration = (typeof entry.duration === 'number' && Number.isFinite(entry.duration) && entry.duration >= 0)
-        ? entry.duration : null;
+      const rawDuration = entry.duration ?? record.durationSeconds ?? entry.durationSeconds ?? null;
+      const hasPositiveDuration = typeof rawDuration === 'number' && Number.isFinite(rawDuration) && rawDuration > 0;
+      if (!hasPositiveDuration && !allowMissingDuration) {
+        rejectedInvalidAttributes.push({ path: entry.path, reason: 'MISSING_DURATION' });
+        continue;
+      }
+      const duration = hasPositiveDuration ? rawDuration : null;
+      const identity = registry.resolveAndRecord(entry, record, statResult);
+      if (identity.changed) registryDirty = true;
 
       admitted.push({
         ...entry,
@@ -320,10 +434,15 @@ export function createRealMediaTrialProvider({
         basename,
         relPath,
         rootId: matchedRoot ? matchedRoot.rootId : (entry.rootId || '__unlisted_root__'),
-        alreadyAdmitted: true
+        alreadyAdmitted: true,
+        fileId: identity.fileId,
+        sceneId: identity.sceneId,
+        identityStatus: identity.identityStatus,
+        logicalMediaKey: identity.logicalMediaKey
       });
     }
 
+    if (registryDirty) registry.flush();
     const limited = admitted.slice(0, normalizedConfig.maxTrialItems);
     diagnostics.skippedReprobeCount = skippedReprobeCount;
     diagnostics.limitedItemCount = limited.length;
@@ -336,30 +455,25 @@ export function createRealMediaTrialProvider({
   function stashSnapshotProvider() {
     const limited = evaluateCandidates({ invokeProbe: true });
 
-    const scenes = limited.map((entry, idx) => {
-      const ordinal = idx + 1;
-      const identity = extractVerifiedStrongIdentity(entry);
-
-      return {
-        id: `real-trial-scene-${ordinal}`,
-        title: path.posix.basename(entry.basename, path.posix.extname(entry.basename)),
-        o_counter: 0,
-        play_count: 0,
-        play_duration: 0,
-        last_played_at: null,
-        files: [{
-          id: `real-trial-file-${ordinal}`,
-          path: entry.path,
-          basename: entry.basename,
-          size: entry.size,
-          duration: entry.duration,
-          alreadyAdmitted: true,
-          identityStatus: identity.identityStatus,
-          logicalMediaKey: identity.logicalMediaKey,
-          fingerprints: Array.isArray(entry.fingerprints) ? entry.fingerprints : []
-        }]
-      };
-    });
+    const scenes = limited.map((entry) => ({
+      id: entry.sceneId,
+      title: path.posix.basename(entry.basename, path.posix.extname(entry.basename)),
+      o_counter: 0,
+      play_count: 0,
+      play_duration: 0,
+      last_played_at: null,
+      files: [{
+        id: entry.fileId,
+        path: entry.path,
+        basename: entry.basename,
+        size: entry.size,
+        duration: entry.duration,
+        alreadyAdmitted: true,
+        identityStatus: entry.identityStatus,
+        logicalMediaKey: entry.logicalMediaKey,
+        fingerprints: Array.isArray(entry.fingerprints) ? entry.fingerprints : []
+      }]
+    }));
 
     return { data: { findScenes: { count: scenes.length, scenes } } };
   }
