@@ -216,20 +216,26 @@ runTest('5. Corrupt middle record throws explicit CORRUPT_JOURNAL_MID_RECORD wit
   });
 });
 
-runTest('6. Corrupt snapshot throws explicit CORRUPT_SNAPSHOT_FILE error', () => {
+runTest('6. Corrupt checkpoint without valid backup/prev journal throws explicit CORRUPT_CHECKPOINT_DATA_GAP error', () => {
   withTempDir(dir => {
-    const snapshotPath = path.join(dir, 'ledger.snapshot.json');
-    fs.writeFileSync(snapshotPath, '{"version":1,"snapshotSeq":', 'utf8');
+    const checkpointPath = path.join(dir, 'ledger.checkpoint.json');
+    fs.writeFileSync(checkpointPath, '{"version":2,"checkpointSeq":', 'utf8');
 
     assert.throws(
       () => createPersistentWatchHistoryStore({ storageDir: dir }),
-      err => err instanceof WatchHistoryPersistenceError && err.code === PERSISTENCE_ERROR_CODES.CORRUPT_SNAPSHOT_FILE
+      err => (
+        err instanceof WatchHistoryPersistenceError &&
+        err.code === PERSISTENCE_ERROR_CODES.CORRUPT_CHECKPOINT_DATA_GAP
+      )
     );
 
-    fs.writeFileSync(snapshotPath, JSON.stringify({ version: 999, snapshotSeq: 0 }), 'utf8');
+    fs.writeFileSync(checkpointPath, JSON.stringify({ version: 999, checkpointSeq: 0 }), 'utf8');
     assert.throws(
       () => createPersistentWatchHistoryStore({ storageDir: dir }),
-      err => err instanceof WatchHistoryPersistenceError && err.code === PERSISTENCE_ERROR_CODES.CORRUPT_SNAPSHOT_FILE
+      err => (
+        err instanceof WatchHistoryPersistenceError &&
+        err.code === PERSISTENCE_ERROR_CODES.CORRUPT_CHECKPOINT_DATA_GAP
+      )
     );
   });
 });
@@ -263,11 +269,11 @@ runTest('7. Snapshot compaction + subsequent WAL appends + restart consistency',
     assert.equal(fs.existsSync(snapshotTmpPath), false);
     assert.equal(fs.statSync(journalPath).size, 0);
 
-    const snapshotJson = JSON.parse(fs.readFileSync(snapshotPath, 'utf8'));
-    assert.equal(snapshotJson.version, PERSISTENCE_FORMAT_VERSION);
-    assert.equal(snapshotJson.snapshotSeq, 2);
-    assert.equal(snapshotJson.committedEventsCount, 2);
-    assert.deepEqual(snapshotJson.recordsByAssetId, store1.getAllAssetHistories());
+    const checkpointJson = JSON.parse(fs.readFileSync(snapshotPath, 'utf8'));
+    assert.equal(checkpointJson.version, PERSISTENCE_FORMAT_VERSION);
+    assert.equal(checkpointJson.checkpointSeq, 2);
+    assert.equal(checkpointJson.committedEventsCount, 2);
+    assert.equal(checkpointJson.assetsById['asset-c1'].totalWatchMs, 2000);
 
     // Append more events to WAL after compaction
     store1.recordEvents([
@@ -386,9 +392,8 @@ runTest('9. External mutation of event & nested fields after recordEvent does no
     assert.equal(store1.getAssetHistory('asset-mut').totalWatchMs, 1000);
     store1.compact();
 
-    const snapshotJson = JSON.parse(fs.readFileSync(store1.getPaths().snapshotPath, 'utf8'));
-    assert.equal(snapshotJson.replayedEvents[0].activeDeltaMs, 1000);
-    assert.deepEqual(snapshotJson.replayedEvents[0].meta, { source: 'browser', tags: ['initial'] });
+    const checkpointJson = JSON.parse(fs.readFileSync(store1.getPaths().checkpointPath, 'utf8'));
+    assert.equal(checkpointJson.assetsById['asset-mut'].totalWatchMs, 1000);
 
     const store2 = createPersistentWatchHistoryStore({
       storageDir: dir,

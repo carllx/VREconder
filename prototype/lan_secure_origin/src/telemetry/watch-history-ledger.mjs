@@ -2,138 +2,47 @@
  * In-Memory File-Level Watch History Ledger Core
  * Ticket 34.4
  *
- * Pure, deterministic, in-memory ledger for tracking verified file-level
- * watch history keyed strictly by `assetId` and isolated by
- * `(sessionId, generation, assetId)`.
+ * Pure, deterministic, in-memory ledger — the SOLE owner of watch event
+ * semantics (`UNKNOWN`/`CONFIRMED_ZERO`/`PLAYED`, out-of-order `seq`
+ * recomputation, `eventId` deduplication, `totalWatchMs`, `effectivePlayCount`,
+ * `lastPlayedAt`) and bounded checkpoint state export/hydration.
  *
  * NOTE: Default thresholds (`DEFAULT_TEST_EFFECTIVE_THRESHOLD_MS` and
  * `DEFAULT_TEST_MAX_TICK_MS`) are configurable test defaults only, NOT frozen
  * product constants.
  */
 
-export const HISTORY_STATUS = Object.freeze({
-  UNKNOWN: 'UNKNOWN',
-  CONFIRMED_ZERO: 'CONFIRMED_ZERO',
-  PLAYED: 'PLAYED'
-});
+import {
+  HISTORY_STATUS,
+  WATCH_EVENT_TYPE,
+  DEFAULT_TEST_EFFECTIVE_THRESHOLD_MS,
+  DEFAULT_TEST_MAX_TICK_MS,
+  DEFAULT_MAX_SEEN_EVENT_IDS,
+  DEFAULT_MAX_EVENTS_PER_STREAM,
+  DEFAULT_MAX_STREAMS,
+  isNonEmptyString,
+  normalizePositiveInt,
+  normalizeNonNegNumber,
+  normalizeGeneration,
+  makeStreamKey,
+  createInitialDerivedState,
+  createInitialAssetState,
+  deriveHistoryStatus,
+  formatAssetSnapshot,
+  buildLedgerResult,
+  validateEventShape,
+  applyEventToState
+} from './watch-history-ledger-helpers.mjs';
 
-export const WATCH_EVENT_TYPE = Object.freeze({
-  OPEN: 'OPEN',
-  SELECT: 'SELECT',
-  PLAY: 'PLAY',
-  WATCH_TICK: 'WATCH_TICK',
-  PAUSE: 'PAUSE',
-  SEEK_START: 'SEEK_START',
-  SEEK_END: 'SEEK_END',
-  STALL_START: 'STALL_START',
-  STALL_END: 'STALL_END',
-  ENDED: 'ENDED',
-  CLOSE: 'CLOSE',
-  CONFIRM_ZERO: 'CONFIRM_ZERO'
-});
-
-const VALID_EVENT_TYPES = new Set(Object.values(WATCH_EVENT_TYPE));
-const NON_INFLATING_EVENTS = new Set([
-  WATCH_EVENT_TYPE.OPEN,
-  WATCH_EVENT_TYPE.SELECT,
-  WATCH_EVENT_TYPE.PAUSE,
-  WATCH_EVENT_TYPE.SEEK_START,
-  WATCH_EVENT_TYPE.SEEK_END,
-  WATCH_EVENT_TYPE.STALL_START,
-  WATCH_EVENT_TYPE.STALL_END,
-  WATCH_EVENT_TYPE.CONFIRM_ZERO
-]);
-
-// Configurable test defaults only — not frozen product constants.
-export const DEFAULT_TEST_EFFECTIVE_THRESHOLD_MS = 30_000;
-export const DEFAULT_TEST_MAX_TICK_MS = 15_000;
-export const DEFAULT_MAX_SEEN_EVENT_IDS = 50_000;
-export const DEFAULT_MAX_EVENTS_PER_STREAM = 2_000;
-export const DEFAULT_MAX_STREAMS = 5_000;
-
-function isNonEmptyString(val) {
-  return typeof val === 'string' && val.trim() !== '';
-}
-
-function normalizePositiveInt(val, fallback) {
-  return Number.isInteger(val) && val > 0 ? val : fallback;
-}
-
-function normalizeNonNegNumber(val, fallback) {
-  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : fallback;
-}
-
-function normalizeGeneration(val) {
-  if (typeof val === 'number' && Number.isFinite(val)) {
-    return String(val);
-  }
-  if (typeof val === 'string' && val.trim() !== '') {
-    return val.trim();
-  }
-  return null;
-}
-
-function normalizeTimestamp(val) {
-  if (val === null || val === undefined) return null;
-  if (typeof val === 'number') {
-    return Number.isFinite(val) && val >= 0 ? Math.trunc(val) : null;
-  }
-  if (typeof val === 'string') {
-    const trimmed = val.trim();
-    if (trimmed === '') return null;
-    const parsed = Date.parse(trimmed);
-    return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : null;
-  }
-  return null;
-}
-
-function makeStreamKey(sessionId, generation, assetId) {
-  return `${sessionId}\u0000${generation}\u0000${assetId}`;
-}
-
-function createInitialDerivedState() {
-  return {
-    activeWatchMs: 0,
-    playCounted: false,
-    hasConfirmZero: false,
-    lastPlayedAt: null,
-    isPaused: false,
-    isSeeking: false,
-    isStalled: false
-  };
-}
-
-function createInitialAssetState(assetId) {
-  return {
-    assetId,
-    historyStatus: HISTORY_STATUS.UNKNOWN,
-    effectivePlayCount: 0,
-    totalWatchMs: 0,
-    confirmZeroCount: 0,
-    lastPlayedAt: null
-  };
-}
-
-function deriveHistoryStatus(assetState) {
-  if (assetState.effectivePlayCount > 0) {
-    return HISTORY_STATUS.PLAYED;
-  }
-  if (assetState.totalWatchMs > 0 || assetState.confirmZeroCount > 0) {
-    return HISTORY_STATUS.CONFIRMED_ZERO;
-  }
-  return HISTORY_STATUS.UNKNOWN;
-}
-
-function formatAssetSnapshot(state) {
-  return {
-    assetId: state.assetId,
-    historyStatus: state.historyStatus,
-    effectivePlayCount: state.effectivePlayCount,
-    totalWatchMs: state.totalWatchMs,
-    totalWatchSeconds: Math.trunc(state.totalWatchMs / 1000),
-    lastPlayedAt: state.lastPlayedAt
-  };
-}
+export {
+  HISTORY_STATUS,
+  WATCH_EVENT_TYPE,
+  DEFAULT_TEST_EFFECTIVE_THRESHOLD_MS,
+  DEFAULT_TEST_MAX_TICK_MS,
+  DEFAULT_MAX_SEEN_EVENT_IDS,
+  DEFAULT_MAX_EVENTS_PER_STREAM,
+  DEFAULT_MAX_STREAMS
+};
 
 /**
  * Create an in-memory, deterministic file-level watch history ledger.
@@ -200,14 +109,19 @@ export function createWatchHistoryLedger(options = {}) {
     const key = makeStreamKey(sessionId, generation, assetId);
     let stream = streams.get(key);
     if (stream) {
-      // Refresh LRU position.
       streams.delete(key);
       streams.set(key, stream);
       return stream;
     }
     while (streams.size >= maxStreams) {
-      const oldestKey = streams.keys().next().value;
-      streams.delete(oldestKey);
+      let evictKey = null;
+      for (const [k, s] of streams.entries()) {
+        if (s.eventsBySeq.size === 0 && s.unsequencedEvents.length === 0) {
+          evictKey = k;
+          break;
+        }
+      }
+      streams.delete(evictKey || streams.keys().next().value);
     }
     stream = {
       sessionId,
@@ -224,82 +138,23 @@ export function createWatchHistoryLedger(options = {}) {
     return stream;
   }
 
-  function resolveThresholdMs(event, sessionId, generation, assetId) {
-    if (!thresholdResolver) {
-      return effectiveThresholdMs;
-    }
-    const durationSeconds = (
-      typeof event.durationSeconds === 'number' &&
-      Number.isFinite(event.durationSeconds) &&
-      event.durationSeconds >= 0
-    )
-      ? event.durationSeconds
-      : null;
-    const resolved = thresholdResolver(durationSeconds, { assetId, sessionId, generation });
-    if (typeof resolved === 'number' && Number.isFinite(resolved) && resolved >= 0) {
-      return resolved;
-    }
-    return effectiveThresholdMs;
+  function applyToState(state, event, stream) {
+    return applyEventToState(state, event, stream, maxTickMs, thresholdResolver, effectiveThresholdMs);
   }
 
-  function applyEventToState(state, event, stream) {
-    const { type } = event;
-    if (type === WATCH_EVENT_TYPE.OPEN || type === WATCH_EVENT_TYPE.SELECT) {
-      return 0;
+  function compactStreamContiguous(stream) {
+    let nextSeq = stream.compactedUpToSeq === null ? 0 : stream.compactedUpToSeq + 1;
+    while (stream.eventsBySeq.has(nextSeq)) {
+      applyToState(stream.base, stream.eventsBySeq.get(nextSeq), stream);
+      stream.eventsBySeq.delete(nextSeq);
+      stream.compactedUpToSeq = nextSeq;
+      stream.compactedCount += 1;
+      nextSeq += 1;
     }
-    if (type === WATCH_EVENT_TYPE.CONFIRM_ZERO) {
-      state.hasConfirmZero = true;
-      return 0;
+    while (stream.unsequencedEvents.length > 0) {
+      applyToState(stream.base, stream.unsequencedEvents.shift(), stream);
+      stream.compactedCount += 1;
     }
-
-    if (type === WATCH_EVENT_TYPE.PAUSE) {
-      state.isPaused = true;
-    } else if (type === WATCH_EVENT_TYPE.SEEK_START) {
-      state.isSeeking = true;
-    } else if (type === WATCH_EVENT_TYPE.SEEK_END) {
-      state.isSeeking = false;
-    } else if (type === WATCH_EVENT_TYPE.STALL_START) {
-      state.isStalled = true;
-    } else if (type === WATCH_EVENT_TYPE.STALL_END) {
-      state.isStalled = false;
-    } else if (type === WATCH_EVENT_TYPE.PLAY) {
-      state.isPaused = false;
-    }
-
-    if (NON_INFLATING_EVENTS.has(type)) {
-      return 0;
-    }
-
-    // Active playback / watch events: PLAY, WATCH_TICK, ENDED, CLOSE.
-    let appliedDeltaMs = 0;
-    if (!state.isPaused && !state.isSeeking && !state.isStalled) {
-      const rawDelta = event.activeDeltaMs;
-      if (typeof rawDelta === 'number' && Number.isFinite(rawDelta) && rawDelta > 0) {
-        appliedDeltaMs = Math.min(rawDelta, maxTickMs);
-      }
-    }
-
-    if (appliedDeltaMs > 0) {
-      state.activeWatchMs += appliedDeltaMs;
-      const ts = normalizeTimestamp(event.timestamp);
-      if (ts !== null) {
-        state.lastPlayedAt = state.lastPlayedAt === null
-          ? ts
-          : Math.max(state.lastPlayedAt, ts);
-      }
-    }
-
-    const thresholdMs = resolveThresholdMs(
-      event,
-      stream.sessionId,
-      stream.generation,
-      stream.assetId
-    );
-    if (!state.playCounted && state.activeWatchMs >= thresholdMs) {
-      state.playCounted = true;
-    }
-
-    return appliedDeltaMs;
   }
 
   function compactStreamIfNeeded(stream) {
@@ -310,7 +165,7 @@ export function createWatchHistoryLedger(options = {}) {
           if (k < minSeq) minSeq = k;
         }
         const oldest = stream.eventsBySeq.get(minSeq);
-        applyEventToState(stream.base, oldest, stream);
+        applyToState(stream.base, oldest, stream);
         stream.eventsBySeq.delete(minSeq);
         stream.compactedUpToSeq = stream.compactedUpToSeq === null
           ? minSeq
@@ -318,7 +173,7 @@ export function createWatchHistoryLedger(options = {}) {
         stream.compactedCount += 1;
       } else if (stream.unsequencedEvents.length > 0) {
         const oldest = stream.unsequencedEvents.shift();
-        applyEventToState(stream.base, oldest, stream);
+        applyToState(stream.base, oldest, stream);
         stream.compactedCount += 1;
       } else {
         break;
@@ -326,21 +181,21 @@ export function createWatchHistoryLedger(options = {}) {
     }
   }
 
-  function recomputeStream(stream, targetEventId) {
+  function recomputeStream(stream, targetEventId = null) {
     const state = { ...stream.base };
     let targetAppliedDeltaMs = 0;
 
     const sortedSeqs = Array.from(stream.eventsBySeq.keys()).sort((a, b) => a - b);
     for (const seq of sortedSeqs) {
       const ev = stream.eventsBySeq.get(seq);
-      const delta = applyEventToState(state, ev, stream);
-      if (ev.eventId === targetEventId) {
+      const delta = applyToState(state, ev, stream);
+      if (targetEventId && ev.eventId === targetEventId) {
         targetAppliedDeltaMs = delta;
       }
     }
     for (const ev of stream.unsequencedEvents) {
-      const delta = applyEventToState(state, ev, stream);
-      if (ev.eventId === targetEventId) {
+      const delta = applyToState(state, ev, stream);
+      if (targetEventId && ev.eventId === targetEventId) {
         targetAppliedDeltaMs = delta;
       }
     }
@@ -356,47 +211,54 @@ export function createWatchHistoryLedger(options = {}) {
     return targetAppliedDeltaMs;
   }
 
-  function buildResult({
-    accepted,
-    deduplicated,
-    reason,
-    assetState,
-    appliedDeltaMs = 0,
-    stream = null
-  }) {
-    const snap = assetState ? formatAssetSnapshot(assetState) : null;
-    return {
-      accepted,
-      deduplicated,
-      reason,
-      assetId: snap ? snap.assetId : null,
-      historyStatus: snap ? snap.historyStatus : HISTORY_STATUS.UNKNOWN,
-      effectivePlayCount: snap ? snap.effectivePlayCount : 0,
-      totalWatchMs: snap ? snap.totalWatchMs : 0,
-      totalWatchSeconds: snap ? snap.totalWatchSeconds : 0,
-      lastPlayedAt: snap ? snap.lastPlayedAt : null,
-      appliedDeltaMs,
-      streamActiveWatchMs: stream ? stream.activeWatchMs : 0,
-      playCountedInStream: stream ? stream.playCounted : false
-    };
+  /**
+   * Pure non-mutating pre-check for persistence WAL ordering:
+   * validates event shape and checks eventId / seq deduplication without
+   * mutating `seenEventIds`, `assets`, `streams`, or counters.
+   */
+  function canAcceptEvent(event) {
+    if (!event || typeof event !== 'object') {
+      return { accepted: false, deduplicated: false, reason: 'INVALID_EVENT' };
+    }
+    const eventId = isNonEmptyString(event.eventId) ? event.eventId.trim() : null;
+    if (!eventId) {
+      return { accepted: false, deduplicated: false, reason: 'MISSING_EVENT_ID' };
+    }
+    if (seenEventIds.has(eventId)) {
+      return { accepted: false, deduplicated: true, reason: 'DUPLICATE_EVENT_ID' };
+    }
+    const validated = validateEventShape(event);
+    if (!validated.ok) {
+      return { accepted: false, deduplicated: false, reason: validated.reason };
+    }
+    const stream = streams.get(makeStreamKey(validated.sessionId, validated.generation, validated.assetId));
+    if (
+      stream &&
+      validated.hasSeq &&
+      (stream.eventsBySeq.has(validated.seq) ||
+        (stream.compactedUpToSeq !== null && validated.seq <= stream.compactedUpToSeq))
+    ) {
+      return { accepted: false, deduplicated: true, reason: 'DUPLICATE_SEQ' };
+    }
+    return { accepted: true, deduplicated: false, reason: 'OK' };
   }
 
   function recordEvent(event) {
     if (!event || typeof event !== 'object') {
       rejectedEvents++;
-      return buildResult({ accepted: false, deduplicated: false, reason: 'INVALID_EVENT', assetState: null });
+      return buildLedgerResult({ accepted: false, deduplicated: false, reason: 'INVALID_EVENT', assetState: null });
     }
 
-    const eventId = isNonEmptyString(event.eventId) ? event.eventId.trim() : null;
-    if (!eventId) {
+    const rawEventId = isNonEmptyString(event.eventId) ? event.eventId.trim() : null;
+    if (!rawEventId) {
       rejectedEvents++;
-      return buildResult({ accepted: false, deduplicated: false, reason: 'MISSING_EVENT_ID', assetState: null });
+      return buildLedgerResult({ accepted: false, deduplicated: false, reason: 'MISSING_EVENT_ID', assetState: null });
     }
 
-    if (seenEventIds.has(eventId)) {
+    if (seenEventIds.has(rawEventId)) {
       deduplicatedEvents++;
       const existingAsset = isNonEmptyString(event.assetId) ? assets.get(event.assetId.trim()) || null : null;
-      return buildResult({
+      return buildLedgerResult({
         accepted: false,
         deduplicated: true,
         reason: 'DUPLICATE_EVENT_ID',
@@ -404,42 +266,19 @@ export function createWatchHistoryLedger(options = {}) {
       });
     }
 
-    const assetId = isNonEmptyString(event.assetId) ? event.assetId.trim() : null;
-    if (!assetId) {
+    const validated = validateEventShape(event);
+    if (!validated.ok) {
       rejectedEvents++;
-      return buildResult({ accepted: false, deduplicated: false, reason: 'INVALID_ASSET_ID', assetState: null });
+      return buildLedgerResult({ accepted: false, deduplicated: false, reason: validated.reason, assetState: null });
     }
 
-    const sessionId = isNonEmptyString(event.sessionId) ? event.sessionId.trim() : null;
-    if (!sessionId) {
-      rejectedEvents++;
-      return buildResult({ accepted: false, deduplicated: false, reason: 'INVALID_SESSION_ID', assetState: null });
-    }
-
-    const generation = normalizeGeneration(event.generation);
-    if (generation === null) {
-      rejectedEvents++;
-      return buildResult({ accepted: false, deduplicated: false, reason: 'INVALID_GENERATION', assetState: null });
-    }
-
-    const type = typeof event.type === 'string' ? event.type.trim() : '';
-    if (!VALID_EVENT_TYPES.has(type)) {
-      rejectedEvents++;
-      return buildResult({ accepted: false, deduplicated: false, reason: 'INVALID_EVENT_TYPE', assetState: null });
-    }
-
-    const hasSeq = event.seq !== undefined && event.seq !== null;
-    if (hasSeq && (!Number.isInteger(event.seq) || event.seq < 0)) {
-      rejectedEvents++;
-      return buildResult({ accepted: false, deduplicated: false, reason: 'INVALID_SEQ', assetState: null });
-    }
-
+    const { eventId, assetId, sessionId, generation, type, hasSeq, seq } = validated;
     const stream = getOrCreateStream(sessionId, generation, assetId);
-    if (hasSeq && (stream.eventsBySeq.has(event.seq) || (stream.compactedUpToSeq !== null && event.seq <= stream.compactedUpToSeq))) {
+    if (hasSeq && (stream.eventsBySeq.has(seq) || (stream.compactedUpToSeq !== null && seq <= stream.compactedUpToSeq))) {
       recordSeenEventId(eventId);
       deduplicatedEvents++;
       const assetState = assets.get(assetId) || createInitialAssetState(assetId);
-      return buildResult({
+      return buildLedgerResult({
         accepted: false,
         deduplicated: true,
         reason: 'DUPLICATE_SEQ',
@@ -454,7 +293,7 @@ export function createWatchHistoryLedger(options = {}) {
     const storedEvent = {
       eventId,
       type,
-      seq: hasSeq ? event.seq : null,
+      seq,
       activeDeltaMs: event.activeDeltaMs,
       timestamp: event.timestamp,
       durationSeconds: event.durationSeconds
@@ -465,7 +304,7 @@ export function createWatchHistoryLedger(options = {}) {
     const prevConfirmZero = stream.hasConfirmZero;
 
     if (hasSeq) {
-      stream.eventsBySeq.set(event.seq, storedEvent);
+      stream.eventsBySeq.set(seq, storedEvent);
     } else {
       stream.unsequencedEvents.push(storedEvent);
     }
@@ -483,7 +322,7 @@ export function createWatchHistoryLedger(options = {}) {
     }
     assetState.historyStatus = deriveHistoryStatus(assetState);
 
-    return buildResult({
+    return buildLedgerResult({
       accepted: true,
       deduplicated: false,
       reason: 'OK',
@@ -531,35 +370,154 @@ export function createWatchHistoryLedger(options = {}) {
       activeWatchMs: stream.activeWatchMs,
       playCounted: stream.playCounted,
       appliedSeqCount: stream.compactedCount + stream.eventsBySeq.size,
+      compactedUpToSeq: stream.compactedUpToSeq,
+      pendingOutOfOrderCount: stream.eventsBySeq.size,
       isPaused: stream.isPaused,
       isSeeking: stream.isSeeking,
       isStalled: stream.isStalled
     };
   }
 
-  function hasProcessedEvent(eventId) {
-    if (!isNonEmptyString(eventId)) return false;
-    return seenEventIds.has(eventId.trim());
-  }
-
-  function getStats() {
+  function exportCheckpointState() {
+    const assetsById = {};
+    for (const key of Array.from(assets.keys()).sort((a, b) => a.localeCompare(b))) {
+      assetsById[key] = { ...assets.get(key) };
+    }
+    const serializedStreams = {};
+    for (const [key, stream] of streams.entries()) {
+      compactStreamContiguous(stream);
+      recomputeStream(stream);
+      const pending = Array.from(stream.eventsBySeq.keys())
+        .sort((a, b) => a - b)
+        .map(seq => stream.eventsBySeq.get(seq));
+      const entry = {
+        sessionId: stream.sessionId,
+        generation: stream.generation,
+        assetId: stream.assetId,
+        compactedUpToSeq: stream.compactedUpToSeq,
+        compactedCount: stream.compactedCount,
+        playCounted: stream.base.playCounted,
+        activeWatchMs: stream.base.activeWatchMs,
+        hasConfirmZero: stream.base.hasConfirmZero,
+        lastPlayedAt: stream.base.lastPlayedAt,
+        lastBlockedState: {
+          isPaused: stream.base.isPaused,
+          isSeeking: stream.base.isSeeking,
+          isStalled: stream.base.isStalled
+        }
+      };
+      if (pending.length > 0) {
+        entry.pendingOutOfOrderEvents = pending;
+      }
+      serializedStreams[key] = entry;
+    }
     return {
-      trackedAssets: assets.size,
-      activeStreams: streams.size,
-      processedEvents: seenEventIds.size,
-      deduplicatedEvents,
-      rejectedEvents
+      assetsById,
+      seenEventIds: Array.from(seenEventIds),
+      streams: serializedStreams
     };
   }
 
+  function hydrateCheckpointState(state) {
+    if (!state || typeof state !== 'object') {
+      throw new TypeError('checkpoint state must be an object');
+    }
+    assets.clear();
+    streams.clear();
+    seenEventIds.clear();
+    deduplicatedEvents = 0;
+    rejectedEvents = 0;
+
+    let hydratedAssets = 0;
+    let hydratedStreams = 0;
+    let hydratedSeenIds = 0;
+
+    if (state.assetsById && typeof state.assetsById === 'object') {
+      for (const [assetId, raw] of Object.entries(state.assetsById)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const asset = {
+          assetId,
+          historyStatus: raw.historyStatus || HISTORY_STATUS.UNKNOWN,
+          effectivePlayCount: Number(raw.effectivePlayCount) || 0,
+          totalWatchMs: Number(raw.totalWatchMs) || 0,
+          confirmZeroCount: Number(raw.confirmZeroCount) || 0,
+          lastPlayedAt: raw.lastPlayedAt ?? null
+        };
+        asset.historyStatus = deriveHistoryStatus(asset);
+        assets.set(assetId, asset);
+        hydratedAssets += 1;
+      }
+    }
+
+    if (Array.isArray(state.seenEventIds)) {
+      const startIdx = Math.max(0, state.seenEventIds.length - maxSeenEventIds);
+      for (let i = startIdx; i < state.seenEventIds.length; i += 1) {
+        if (isNonEmptyString(state.seenEventIds[i])) {
+          seenEventIds.add(state.seenEventIds[i].trim());
+          hydratedSeenIds += 1;
+        }
+      }
+    }
+
+    if (state.streams && typeof state.streams === 'object') {
+      for (const [key, rawStream] of Object.entries(state.streams)) {
+        if (!rawStream || typeof rawStream !== 'object') continue;
+        const b = rawStream.lastBlockedState || {};
+        const base = {
+          activeWatchMs: Number(rawStream.activeWatchMs) || 0,
+          playCounted: Boolean(rawStream.playCounted),
+          hasConfirmZero: Boolean(rawStream.hasConfirmZero),
+          lastPlayedAt: rawStream.lastPlayedAt ?? null,
+          isPaused: Boolean(b.isPaused),
+          isSeeking: Boolean(b.isSeeking),
+          isStalled: Boolean(b.isStalled)
+        };
+        const eventsBySeq = new Map();
+        const pendingList = Array.isArray(rawStream.pendingOutOfOrderEvents)
+          ? rawStream.pendingOutOfOrderEvents
+          : [];
+        for (const ev of pendingList) {
+          if (ev && typeof ev === 'object' && Number.isInteger(ev.seq)) {
+            eventsBySeq.set(ev.seq, ev);
+          }
+        }
+        const stream = {
+          sessionId: rawStream.sessionId,
+          generation: rawStream.generation,
+          assetId: rawStream.assetId,
+          base,
+          eventsBySeq,
+          unsequencedEvents: [],
+          compactedUpToSeq: Number.isInteger(rawStream.compactedUpToSeq) ? rawStream.compactedUpToSeq : null,
+          compactedCount: Number.isInteger(rawStream.compactedCount) ? rawStream.compactedCount : 0,
+          ...base
+        };
+        recomputeStream(stream);
+        streams.set(key, stream);
+        hydratedStreams += 1;
+      }
+    }
+
+    return { hydratedAssets, hydratedStreams, hydratedSeenIds };
+  }
+
   return {
+    canAcceptEvent,
     recordEvent,
     recordEvents,
     getAssetHistory,
     getAllAssetHistories,
     getStreamState,
-    hasProcessedEvent,
-    getStats
+    hasProcessedEvent: id => (isNonEmptyString(id) ? seenEventIds.has(id.trim()) : false),
+    getStats: () => ({
+      trackedAssets: assets.size,
+      activeStreams: streams.size,
+      processedEvents: seenEventIds.size,
+      deduplicatedEvents,
+      rejectedEvents
+    }),
+    exportCheckpointState,
+    hydrateCheckpointState
   };
 }
 

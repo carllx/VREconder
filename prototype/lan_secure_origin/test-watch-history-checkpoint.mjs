@@ -17,7 +17,11 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import { createPersistentWatchHistoryStore } from './src/telemetry/watch-history-persistence.mjs';
-import { createBoundedWatchHistoryCheckpointStore } from './src/telemetry/watch-history-checkpoint.mjs';
+import {
+  CHECKPOINT_ERROR_CODES,
+  WatchHistoryCheckpointError,
+  createBoundedWatchHistoryCheckpointStore
+} from './src/telemetry/watch-history-checkpoint.mjs';
 import { HISTORY_STATUS, WATCH_EVENT_TYPE } from './src/telemetry/watch-history-ledger.mjs';
 
 function makeTempDir(prefix) {
@@ -298,7 +302,7 @@ function testInterruptedSwitchoverRecovery() {
     }
   }
 
-  // 4c: Corrupt primary checkpoint with valid .bak + newer journal tail
+  // 4c: Corrupt primary checkpoint with valid .bak + journal.prev.ndjson recovers 100%
   {
     const dir = makeTempDir('wh-cp-int-corrupt-');
     try {
@@ -307,7 +311,7 @@ function testInterruptedSwitchoverRecovery() {
       store.compact();
 
       store.recordEvent(makeEvent({ eventId: 'c2', assetId: 'asset-3', seq: 1, activeDeltaMs: 4000 }));
-      store.compact(); // Now .bak has seq=1 (5000ms), .json has seq=2 (9000ms)
+      store.compact(); // Now .bak has seq=1 (5000ms), .prev.ndjson has c2 (4000ms), .json has seq=2 (9000ms)
 
       // Corrupt primary checkpoint.json
       fs.writeFileSync(store.getPaths().checkpointPath, '{CORRUPT_JSON', 'utf8');
@@ -315,7 +319,35 @@ function testInterruptedSwitchoverRecovery() {
       store = createBoundedWatchHistoryCheckpointStore({ storageDir: dir });
       const diag = store.getRecoveryDiagnostics();
       assert.equal(diag.recoveredFromBackup, true);
-      assert.equal(store.getAssetHistory('asset-3').totalWatchMs, 5000);
+      assert.equal(diag.recoveredFromBackupWithJournal, true);
+      assert.equal(store.getAssetHistory('asset-3').totalWatchMs, 9000);
+    } finally {
+      rmTempDir(dir);
+    }
+  }
+
+  // 4d: Corrupt primary checkpoint with missing/corrupt journal.prev.ndjson fails explicitly with CORRUPT_CHECKPOINT_DATA_GAP
+  {
+    const dir = makeTempDir('wh-cp-int-gap-');
+    try {
+      const store = createBoundedWatchHistoryCheckpointStore({ storageDir: dir });
+      store.recordEvent(makeEvent({ eventId: 'd1', assetId: 'asset-4', seq: 0, activeDeltaMs: 1000 }));
+      store.compact();
+
+      store.recordEvent(makeEvent({ eventId: 'd2', assetId: 'asset-4', seq: 1, activeDeltaMs: 1000 }));
+      store.compact(); // .bak=1000ms, .prev.ndjson=d2 (1000ms), .json=2000ms
+
+      const { checkpointPath, checkpointBakPath, journalPrevPath } = store.getPaths();
+      const bakBefore = fs.readFileSync(checkpointBakPath, 'utf8');
+      fs.writeFileSync(checkpointPath, '{CORRUPT_JSON', 'utf8');
+      fs.unlinkSync(journalPrevPath);
+
+      assert.throws(
+        () => createBoundedWatchHistoryCheckpointStore({ storageDir: dir }),
+        err => err instanceof WatchHistoryCheckpointError && err.code === CHECKPOINT_ERROR_CODES.CORRUPT_CHECKPOINT_DATA_GAP
+      );
+      // Must never overwrite .bak during failed recovery
+      assert.equal(fs.readFileSync(checkpointBakPath, 'utf8'), bakBefore);
     } finally {
       rmTempDir(dir);
     }
@@ -349,9 +381,13 @@ function runStorageAndReplayBenchmark() {
       }));
     }
 
-    const legacyStore = createPersistentWatchHistoryStore({ storageDir: dirLegacy });
-    legacyStore.recordEvents(events);
-    legacyStore.compact();
+    const unifiedStore = createPersistentWatchHistoryStore({
+      storageDir: dirLegacy,
+      ledgerOptions: { maxSeenEventIds: 500, maxStreams: 100 }
+    });
+    unifiedStore.recordEvents(events);
+    const rawJournalBytes = fs.statSync(unifiedStore.getPaths().journalPath).size;
+    unifiedStore.compact();
 
     const boundedStore = createBoundedWatchHistoryCheckpointStore({
       storageDir: dirBounded,
@@ -361,12 +397,15 @@ function runStorageAndReplayBenchmark() {
     boundedStore.recordEvents(events);
     boundedStore.compact();
 
-    const legacyBytes = fs.statSync(legacyStore.getPaths().snapshotPath).size;
+    const unifiedBytes = fs.statSync(unifiedStore.getPaths().checkpointPath).size;
     const boundedBytes = fs.statSync(boundedStore.getPaths().checkpointPath).size;
 
-    const t0Legacy = performance.now();
-    const legacyReloaded = createPersistentWatchHistoryStore({ storageDir: dirLegacy });
-    const legacyStartupMs = performance.now() - t0Legacy;
+    const t0Unified = performance.now();
+    const unifiedReloaded = createPersistentWatchHistoryStore({
+      storageDir: dirLegacy,
+      ledgerOptions: { maxSeenEventIds: 500, maxStreams: 100 }
+    });
+    const unifiedStartupMs = performance.now() - t0Unified;
 
     const t0Bounded = performance.now();
     const boundedReloaded = createBoundedWatchHistoryCheckpointStore({
@@ -376,18 +415,18 @@ function runStorageAndReplayBenchmark() {
     });
     const boundedStartupMs = performance.now() - t0Bounded;
 
-    assert.deepEqual(boundedReloaded.getAllAssetHistories(), legacyReloaded.getAllAssetHistories());
-    assert.deepEqual(boundedReloaded.toVerifiedHistoryMap(), legacyReloaded.toVerifiedHistoryMap());
-    assert.ok(boundedBytes < legacyBytes * 0.25, `Expected bounded (${boundedBytes}B) << legacy (${legacyBytes}B)`);
+    assert.deepEqual(boundedReloaded.getAllAssetHistories(), unifiedReloaded.getAllAssetHistories());
+    assert.deepEqual(boundedReloaded.toVerifiedHistoryMap(), unifiedReloaded.toVerifiedHistoryMap());
+    assert.equal(unifiedBytes, boundedBytes);
+    assert.ok(boundedBytes < rawJournalBytes * 0.25, `Expected bounded (${boundedBytes}B) << raw journal (${rawJournalBytes}B)`);
 
-    const sizeReductionPct = (((legacyBytes - boundedBytes) / legacyBytes) * 100).toFixed(1);
-    const speedup = (legacyStartupMs / Math.max(boundedStartupMs, 0.01)).toFixed(2);
+    const sizeReductionPct = (((rawJournalBytes - boundedBytes) / rawJournalBytes) * 100).toFixed(1);
 
     console.log('\n=== Benchmark (2,500 synthetic events, 25 assets, 50 streams) ===');
-    console.log(`O(N) replayedEvents snapshot size : ${legacyBytes.toLocaleString()} bytes`);
+    console.log(`Raw NDJSON journal size          : ${rawJournalBytes.toLocaleString()} bytes`);
     console.log(`Bounded checkpoint size          : ${boundedBytes.toLocaleString()} bytes (${sizeReductionPct}% smaller)`);
-    console.log(`O(N) startup replay time         : ${legacyStartupMs.toFixed(2)} ms`);
-    console.log(`Bounded checkpoint startup time  : ${boundedStartupMs.toFixed(2)} ms (${speedup}x faster)`);
+    console.log(`Unified store startup time       : ${unifiedStartupMs.toFixed(2)} ms`);
+    console.log(`Bounded checkpoint startup time  : ${boundedStartupMs.toFixed(2)} ms`);
     console.log('[PASS] runStorageAndReplayBenchmark');
   } finally {
     rmTempDir(dirLegacy);
