@@ -15,6 +15,8 @@ import { initAudioContext } from './controls/audio-haptics.js';
 import { profileStorage, computeMediaFingerprint, getEffectiveViewerProfile } from './core/projection-profile.js';
 import { CalibrationUI } from './controls/calibration-ui.js';
 import { ControllerInputProbe, setRemoteLogFunction } from './controls/controller-input-probe.js';
+import { PilotQueueClient, mountPilotDebugBar } from './media/pilot-queue-client.js';
+import { WatchEventCollector } from './media/watch-event-collector.js';
 
 // Global error handlers & Remote Diagnostics
 export function remoteLog(level, message, data = null) {
@@ -207,6 +209,44 @@ mediaController.selectVideo = async (relPath) => {
   return await originalSelectVideo(relPath);
 };
 
+const pilotQueueClient = new PilotQueueClient();
+let watchCollector = null;
+
+function applyQueueToPlayer(items) {
+  state.videoList = items;
+  if (mediaController.videoSelect) {
+    mediaController.videoSelect.innerHTML = '';
+    items.forEach((v) => {
+      const opt = document.createElement('option');
+      opt.value = v.relPath;
+      opt.textContent = (v.sizeGB ? `[${v.sizeGB}] ` : '') + v.name;
+      mediaController.videoSelect.appendChild(opt);
+    });
+  }
+}
+
+window.__vrePilot = {
+  getFrozenQueue: () => pilotQueueClient.getFrozenQueue(),
+  refreshQueue: async (opts) => {
+    const res = await pilotQueueClient.refreshQueue(opts);
+    if (res && res.ok && Array.isArray(res.items) && res.items.length > 0) {
+      applyQueueToPlayer(res.items);
+    }
+    return res;
+  },
+  getCollectorSnapshot: () => watchCollector ? {
+    enabled: watchCollector.enabled,
+    sessionId: watchCollector.sessionId,
+    assetId: watchCollector.assetId,
+    generation: watchCollector.generation,
+    seq: watchCollector.seq,
+    activeWatchMs: watchCollector.activeWatchMs,
+    isOpen: watchCollector.isOpen,
+    isPlaying: watchCollector.isPlaying,
+    queueLength: watchCollector.getQueueLength()
+  } : null
+};
+
 // Bootstrap hydration sequence: hydrate server profiles first, then bind initial media
 async function bootstrapApp() {
   state.firstFrameTimings.appShellReadyAt = performance.now();
@@ -214,7 +254,29 @@ async function bootstrapApp() {
   if (calibrationUI.storage && calibrationUI.storage.activeViewerProfile) {
     calibrationUI.activeViewerProfile = calibrationUI.storage.activeViewerProfile;
   }
-  await mediaController.loadVideoList();
+  const pilotStatus = await pilotQueueClient.fetchPilotStatus();
+  if (pilotStatus && pilotStatus.pilotEnabled === true) {
+    watchCollector = new WatchEventCollector({ enabled: true });
+    if (typeof mediaController.attachWatchCollector === 'function') {
+      mediaController.attachWatchCollector(watchCollector);
+    }
+    window.addEventListener('pagehide', () => {
+      if (watchCollector) {
+        watchCollector.close({ keepalive: true });
+        void watchCollector.flush({ keepalive: true });
+      }
+    });
+    mountPilotDebugBar({ queueClient: pilotQueueClient, collector: watchCollector, videoElement: video, mediaController });
+    const queueResult = await pilotQueueClient.loadFrozenQueue({ mode: 'UNWATCHED_FIRST', seed: 1 });
+    if (queueResult && queueResult.ok && Array.isArray(queueResult.items) && queueResult.items.length > 0) {
+      applyQueueToPlayer(queueResult.items);
+      await mediaController.selectVideo(queueResult.items[0].relPath);
+    } else {
+      await mediaController.loadVideoList();
+    }
+  } else {
+    await mediaController.loadVideoList();
+  }
   // Re-bind current active video profile after full hydration
   if (state.videoPath) {
     const found = (state.videoList || []).find(v => v.relPath === state.videoPath);

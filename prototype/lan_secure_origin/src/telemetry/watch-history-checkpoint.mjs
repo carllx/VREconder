@@ -12,6 +12,7 @@
  *   committed records or fail explicitly with `CORRUPT_CHECKPOINT_DATA_GAP`
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -139,40 +140,97 @@ function parseJournalLine(line) {
   }
 }
 
-function parsePrevJournalStrict(fsOps, prevJournalPath, backupCheckpointSeq) {
-  if (!fsOps.existsSync(prevJournalPath)) {
-    return { ok: false, reason: 'MISSING_PREV_JOURNAL' };
+function sha256Hex(content) {
+  return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+function isValidCheckpointMetaObject(meta) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false;
+  if (meta.version !== CHECKPOINT_FORMAT_VERSION) return false;
+  if (!Number.isInteger(meta.prevCheckpointSeq) || meta.prevCheckpointSeq < 0) return false;
+  if (!Number.isInteger(meta.latestCheckpointSeq) || meta.latestCheckpointSeq < meta.prevCheckpointSeq) return false;
+  if (!Number.isInteger(meta.expectedPrevRecordCount) || meta.expectedPrevRecordCount < 0) return false;
+  if (typeof meta.expectedPrevSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(meta.expectedPrevSha256)) return false;
+
+  if (meta.expectedPrevRecordCount === 0) {
+    return (
+      meta.expectedPrevFirstSeq === null &&
+      meta.expectedPrevLastSeq === null &&
+      meta.latestCheckpointSeq === meta.prevCheckpointSeq
+    );
   }
-  const raw = fsOps.readFileSync(prevJournalPath, 'utf8');
+  return (
+    Number.isInteger(meta.expectedPrevFirstSeq) &&
+    Number.isInteger(meta.expectedPrevLastSeq) &&
+    meta.expectedPrevFirstSeq === meta.prevCheckpointSeq + 1 &&
+    meta.expectedPrevLastSeq === meta.latestCheckpointSeq &&
+    meta.expectedPrevLastSeq - meta.expectedPrevFirstSeq + 1 === meta.expectedPrevRecordCount
+  );
+}
+
+function analyzeJournalContent(raw, prevCheckpointSeq, latestCheckpointSeq) {
+  const sha256 = sha256Hex(raw);
   if (raw.length === 0) {
-    return { ok: true, records: [] };
+    return { ok: true, records: [], sha256, firstSeq: null, lastSeq: null };
   }
   const lines = raw.split(/\r?\n/);
   if (raw.endsWith('\n') && lines[lines.length - 1] === '') {
     lines.pop();
   }
   const records = [];
-  let expectedNextSeq = backupCheckpointSeq + 1;
+  let expectedNextSeq = prevCheckpointSeq + 1;
   for (let i = 0; i < lines.length; i += 1) {
     const parsed = parseJournalLine(lines[i]);
     if (!parsed.ok) {
       return { ok: false, reason: 'CORRUPT_PREV_JOURNAL_LINE', lineNumber: i + 1 };
     }
     const { record } = parsed;
-    if (Number.isInteger(record.journalSeq) && record.journalSeq > backupCheckpointSeq) {
-      if (record.journalSeq !== expectedNextSeq) {
-        return {
-          ok: false,
-          reason: 'PREV_JOURNAL_SEQ_GAP',
-          expectedSeq: expectedNextSeq,
-          actualSeq: record.journalSeq
-        };
-      }
-      expectedNextSeq += 1;
+    if (!Number.isInteger(record.journalSeq)) {
+      return { ok: false, reason: 'MISSING_PREV_JOURNAL_SEQ', lineNumber: i + 1 };
     }
+    if (record.journalSeq !== expectedNextSeq) {
+      return {
+        ok: false,
+        reason: 'PREV_JOURNAL_SEQ_GAP',
+        expectedSeq: expectedNextSeq,
+        actualSeq: record.journalSeq
+      };
+    }
+    expectedNextSeq += 1;
     records.push(record);
   }
-  return { ok: true, records };
+  const firstSeq = records.length > 0 ? records[0].journalSeq : null;
+  const lastSeq = records.length > 0 ? records[records.length - 1].journalSeq : null;
+  if (records.length > 0 && lastSeq !== latestCheckpointSeq) {
+    return {
+      ok: false,
+      reason: 'PREV_JOURNAL_ENDPOINT_MISMATCH',
+      expectedLastSeq: latestCheckpointSeq,
+      actualLastSeq: lastSeq
+    };
+  }
+  return { ok: true, records, sha256, firstSeq, lastSeq };
+}
+
+function parsePrevJournalStrict(fsOps, prevJournalPath, meta) {
+  if (!fsOps.existsSync(prevJournalPath)) {
+    return { ok: false, reason: 'MISSING_PREV_JOURNAL' };
+  }
+  const raw = fsOps.readFileSync(prevJournalPath, 'utf8');
+  if (sha256Hex(raw) !== meta.expectedPrevSha256) {
+    return { ok: false, reason: 'PREV_JOURNAL_SHA256_MISMATCH' };
+  }
+  const analyzed = analyzeJournalContent(raw, meta.prevCheckpointSeq, meta.latestCheckpointSeq);
+  if (!analyzed.ok) {
+    return analyzed;
+  }
+  if (analyzed.records.length !== meta.expectedPrevRecordCount) {
+    return { ok: false, reason: 'PREV_JOURNAL_COUNT_MISMATCH' };
+  }
+  if (analyzed.firstSeq !== meta.expectedPrevFirstSeq || analyzed.lastSeq !== meta.expectedPrevLastSeq) {
+    return { ok: false, reason: 'PREV_JOURNAL_SEQ_RANGE_MISMATCH' };
+  }
+  return { ok: true, records: analyzed.records };
 }
 
 /**
@@ -214,6 +272,8 @@ export function createBoundedWatchHistoryCheckpointStore(config = {}) {
   const checkpointTmpPath = path.join(resolvedDir, 'ledger.checkpoint.tmp');
   const checkpointBakPath = path.join(resolvedDir, 'ledger.checkpoint.bak');
   const checkpointBakTmpPath = path.join(resolvedDir, 'ledger.checkpoint.bak.tmp');
+  const checkpointMetaPath = path.join(resolvedDir, 'ledger.checkpoint.meta.json');
+  const checkpointMetaTmpPath = path.join(resolvedDir, 'ledger.checkpoint.meta.tmp');
   const switchoverMarkerPath = path.join(resolvedDir, 'ledger.checkpoint.switchover.json');
 
   fsOps.mkdirSync(resolvedDir, { recursive: true });
@@ -259,12 +319,29 @@ export function createBoundedWatchHistoryCheckpointStore(config = {}) {
       );
     }
 
-    const prevJournal = parsePrevJournalStrict(fsOps, journalPrevPath, backup.data.checkpointSeq);
+    const meta = parseJsonFileSafe(fsOps, checkpointMetaPath);
+    if (!meta.exists || !meta.ok || !isValidCheckpointMetaObject(meta.data)) {
+      throw new WatchHistoryCheckpointError(
+        CHECKPOINT_ERROR_CODES.CORRUPT_CHECKPOINT_DATA_GAP,
+        `Corrupt primary checkpoint at ${checkpointPath} and missing or invalid checkpoint metadata at ${checkpointMetaPath}`,
+        { filePath: checkpointPath, checkpointMetaPath, reason: 'MISSING_OR_INVALID_META', cause: meta.error }
+      );
+    }
+
+    if (backup.data.checkpointSeq !== meta.data.prevCheckpointSeq) {
+      throw new WatchHistoryCheckpointError(
+        CHECKPOINT_ERROR_CODES.CORRUPT_CHECKPOINT_DATA_GAP,
+        `Corrupt primary checkpoint at ${checkpointPath}: backup checkpointSeq (${backup.data.checkpointSeq}) does not match meta.prevCheckpointSeq (${meta.data.prevCheckpointSeq})`,
+        { filePath: checkpointPath, backupPath: checkpointBakPath, checkpointMetaPath, reason: 'BACKUP_META_SEQ_MISMATCH' }
+      );
+    }
+
+    const prevJournal = parsePrevJournalStrict(fsOps, journalPrevPath, meta.data);
     if (!prevJournal.ok) {
       throw new WatchHistoryCheckpointError(
         CHECKPOINT_ERROR_CODES.CORRUPT_CHECKPOINT_DATA_GAP,
         `Corrupt primary checkpoint at ${checkpointPath} and cannot recover without data gap (${prevJournal.reason})`,
-        { filePath: checkpointPath, backupPath: checkpointBakPath, journalPrevPath, reason: prevJournal.reason }
+        { filePath: checkpointPath, backupPath: checkpointBakPath, checkpointMetaPath, journalPrevPath, reason: prevJournal.reason }
       );
     }
 
@@ -425,7 +502,25 @@ export function createBoundedWatchHistoryCheckpointStore(config = {}) {
       writeFileAtomicSync(fsOps, checkpointBakTmpPath, checkpointBakPath, fsOps.readFileSync(checkpointPath, 'utf8'));
     }
     const activeJournalContent = fsOps.existsSync(journalPath) ? fsOps.readFileSync(journalPath, 'utf8') : '';
+    const analyzed = analyzeJournalContent(activeJournalContent, checkpointSeq, payload.checkpointSeq);
+    if (!analyzed.ok) {
+      throw new WatchHistoryCheckpointError(
+        CHECKPOINT_ERROR_CODES.CORRUPT_CHECKPOINT_DATA_GAP,
+        `Cannot compact with inconsistent active journal (${analyzed.reason})`,
+        { journalPath, reason: analyzed.reason }
+      );
+    }
+    const metaPayload = {
+      version: CHECKPOINT_FORMAT_VERSION,
+      prevCheckpointSeq: checkpointSeq,
+      latestCheckpointSeq: payload.checkpointSeq,
+      expectedPrevRecordCount: analyzed.records.length,
+      expectedPrevFirstSeq: analyzed.firstSeq,
+      expectedPrevLastSeq: analyzed.lastSeq,
+      expectedPrevSha256: analyzed.sha256
+    };
     writeFileAtomicSync(fsOps, journalPrevTmpPath, journalPrevPath, activeJournalContent);
+    writeFileAtomicSync(fsOps, checkpointMetaTmpPath, checkpointMetaPath, JSON.stringify(metaPayload));
 
     writeAndFsyncSync(
       fsOps,
@@ -434,7 +529,9 @@ export function createBoundedWatchHistoryCheckpointStore(config = {}) {
       JSON.stringify({
         phase: 'SWITCHOVER_STARTED',
         prevCheckpointSeq: checkpointSeq,
-        targetCheckpointSeq: payload.checkpointSeq
+        targetCheckpointSeq: payload.checkpointSeq,
+        expectedPrevRecordCount: metaPayload.expectedPrevRecordCount,
+        expectedPrevSha256: metaPayload.expectedPrevSha256
       })
     );
     if (typeof hooks.afterSwitchoverMarker === 'function') hooks.afterSwitchoverMarker();
@@ -489,6 +586,8 @@ export function createBoundedWatchHistoryCheckpointStore(config = {}) {
       snapshotTmpPath: checkpointTmpPath,
       checkpointBakPath,
       checkpointBakTmpPath,
+      checkpointMetaPath,
+      checkpointMetaTmpPath,
       switchoverMarkerPath
     })
   };

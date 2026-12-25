@@ -431,5 +431,57 @@ runTest('11. Fault Scenario: exceeding bounded cache window (maxBoundedSeenIds: 
   });
 });
 
+runTest('12. Browser Backup Journal Integrity (3x1000ms): full prev recovers 3000ms; empty or truncated-last-record throws CORRUPT_CHECKPOINT_DATA_GAP', () => {
+  for (const mode of ['full', 'empty', 'delete-last-record']) {
+    withTempDir(dir => {
+      const ledgerOptions = { effectiveThresholdMs: 1000, maxTickMs: 10000 };
+      const store1 = createPersistentWatchHistoryStore({ storageDir: dir, ledgerOptions });
+
+      store1.recordEvents([makePlay('p-3k', 1), makeTick('t1-3k', 2, 1000)]);
+      store1.compact();
+      assert.equal(store1.getAssetHistory('asset-1').totalWatchMs, 1000);
+
+      store1.recordEvents([makeTick('t2-3k', 3, 1000), makeTick('t3-3k', 4, 1000)]);
+      store1.compact();
+      assert.equal(store1.getAssetHistory('asset-1').totalWatchMs, 3000);
+
+      const paths = store1.getPaths();
+      const bakBefore = fs.readFileSync(paths.checkpointBakPath, 'utf8');
+      const journalBefore = fs.readFileSync(paths.journalPath, 'utf8');
+      const metaBefore = fs.readFileSync(paths.checkpointMetaPath, 'utf8');
+
+      fs.writeFileSync(paths.checkpointPath, '{CORRUPT_PRIMARY', 'utf8');
+
+      if (mode === 'full') {
+        const store2 = createPersistentWatchHistoryStore({ storageDir: dir, ledgerOptions });
+        const diag = store2.getRecoveryDiagnostics();
+        assert.equal(diag.recoveredFromBackup, true);
+        assert.equal(diag.recoveredFromBackupWithJournal, true);
+        assert.equal(store2.getAssetHistory('asset-1').totalWatchMs, 3000);
+        assert.equal(store2.getAssetHistory('asset-1').historyStatus, HISTORY_STATUS.PLAYED);
+      } else {
+        let prevAfterTamper = '';
+        if (mode === 'delete-last-record') {
+          const lines = fs.readFileSync(paths.journalPrevPath, 'utf8').trimEnd().split('\n');
+          assert.equal(lines.length, 2);
+          prevAfterTamper = `${lines[0]}\n`;
+        }
+        fs.writeFileSync(paths.journalPrevPath, prevAfterTamper, 'utf8');
+
+        assert.throws(
+          () => createPersistentWatchHistoryStore({ storageDir: dir, ledgerOptions }),
+          err => err instanceof WatchHistoryPersistenceError &&
+            err.code === PERSISTENCE_ERROR_CODES.CORRUPT_CHECKPOINT_DATA_GAP
+        );
+
+        assert.equal(fs.readFileSync(paths.checkpointBakPath, 'utf8'), bakBefore);
+        assert.equal(fs.readFileSync(paths.journalPath, 'utf8'), journalBefore);
+        assert.equal(fs.readFileSync(paths.checkpointMetaPath, 'utf8'), metaBefore);
+        assert.equal(fs.readFileSync(paths.journalPrevPath, 'utf8'), prevAfterTamper);
+      }
+    });
+  }
+});
+
 console.log(`\nReliability Results: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exitCode = 1;

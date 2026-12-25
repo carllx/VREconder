@@ -26,11 +26,18 @@ export class MediaController {
       ? options.syncAdmissionBypass
       : (typeof window === 'undefined');
 
+    // Issue #34: Optional real player watch event collector
+    this.watchCollector = (options && options.watchCollector) || null;
+
     this.initListeners();
   }
 
   attachRenderer(renderer) {
     this.renderer = renderer;
+  }
+
+  attachWatchCollector(collector) {
+    this.watchCollector = collector || null;
   }
 
   setRemoteLogHook(fn) {
@@ -94,6 +101,9 @@ export class MediaController {
       state.videoDuration = this.video.duration;
       state.videoWidth = this.video.videoWidth;
       state.videoHeight = this.video.videoHeight;
+      if (this.watchCollector && typeof this.watchCollector.setDuration === 'function') {
+        this.watchCollector.setDuration(this.video.duration);
+      }
       if (state.firstFrameTimings.selectedAt) {
         state.firstFrameTimings.metadataAt = performance.now();
         state.firstFrameTimings.statusText = 'Metadata Loaded';
@@ -181,6 +191,9 @@ export class MediaController {
         const elTime = document.getElementById('valVideoTime');
         if (elTime) elTime.textContent = this.video.currentTime.toFixed(1) + 's';
       }
+      if (this.watchCollector && typeof this.watchCollector.onTimeUpdate === 'function') {
+        this.watchCollector.onTimeUpdate(this.video.currentTime);
+      }
     });
 
     const perfEvents = ['waiting', 'stalled', 'playing', 'canplay', 'seeking', 'seeked', 'pause', 'error'];
@@ -195,12 +208,60 @@ export class MediaController {
         const elStat = document.getElementById('valPlayStatus');
         if (elStat) { elStat.textContent = 'Playing'; elStat.style.color = '#34d399'; }
       }
+      if (this.watchCollector && typeof this.watchCollector.onPlay === 'function') {
+        this.watchCollector.onPlay();
+      }
+    });
+
+    this.video.addEventListener('playing', () => {
+      if (this.watchCollector && typeof this.watchCollector.onPlay === 'function') {
+        this.watchCollector.onPlay();
+      }
     });
 
     this.video.addEventListener('pause', () => {
       if (typeof document !== 'undefined') {
         const elStat = document.getElementById('valPlayStatus');
         if (elStat) { elStat.textContent = 'Paused'; elStat.style.color = '#fbbf24'; }
+      }
+      if (this.watchCollector && typeof this.watchCollector.onPause === 'function') {
+        this.watchCollector.onPause();
+      }
+    });
+
+    this.video.addEventListener('seeking', () => {
+      if (this.watchCollector && typeof this.watchCollector.onSeeking === 'function') {
+        this.watchCollector.onSeeking();
+      }
+    });
+
+    this.video.addEventListener('seeked', () => {
+      if (this.watchCollector && typeof this.watchCollector.onSeeked === 'function') {
+        this.watchCollector.onSeeked();
+      }
+    });
+
+    this.video.addEventListener('waiting', () => {
+      if (this.watchCollector && typeof this.watchCollector.onStallStart === 'function') {
+        this.watchCollector.onStallStart();
+      }
+    });
+
+    this.video.addEventListener('stalled', () => {
+      if (this.watchCollector && typeof this.watchCollector.onStallStart === 'function') {
+        this.watchCollector.onStallStart();
+      }
+    });
+
+    this.video.addEventListener('canplay', () => {
+      if (this.watchCollector && typeof this.watchCollector.onStallEnd === 'function') {
+        this.watchCollector.onStallEnd();
+      }
+    });
+
+    this.video.addEventListener('ended', () => {
+      if (this.watchCollector && typeof this.watchCollector.onEnded === 'function') {
+        this.watchCollector.onEnded();
       }
     });
 
@@ -332,6 +393,10 @@ export class MediaController {
 
       // Admission granted: attach to video element
       state.firstFrameTimings.statusText = 'Opening ' + relPath.split('/').pop();
+      if (this.watchCollector && typeof this.watchCollector.open === 'function') {
+        const matchedItem = Array.isArray(state.videoList) ? state.videoList.find(v => v.relPath === relPath) : null;
+        this.watchCollector.open((matchedItem && matchedItem.assetId) || relPath, generation);
+      }
       if (this.video) {
         this.attachGenerationListeners(generation, relPath);
         this.video.src = '/video?path=' + encodeURIComponent(relPath);
