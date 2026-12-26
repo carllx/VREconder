@@ -417,9 +417,26 @@
 
       const verdictBody = document.getElementById('verdictBody');
       verdictBody.innerHTML = '';
-      bannerText.textContent = 'Batch Probe 模式已就绪，等待任务...';
+      bannerText.textContent = 'Batch Probe 模式已就绪，点击下方按钮开始探测';
       bannerProgress.textContent = '0/0';
       const batchRows = new Map();
+
+      const btnStart = document.createElement('button');
+      btnStart.id = 'btnStartBatchProbe';
+      btnStart.textContent = '▶ 开始 / 继续自动探测';
+      btnStart.style.cssText = 'display:none;width:100%;padding:12px 16px;margin-bottom:12px;border:none;border-radius:8px;background:#0284c7;color:#fff;font-size:1rem;font-weight:700;cursor:pointer;';
+      statusBanner.parentNode.insertBefore(btnStart, statusBanner.nextSibling);
+      btnStart.addEventListener('click', async () => {
+        btnStart.disabled = true;
+        btnStart.textContent = '正在启动...';
+        try {
+          await fetch('/api/batch-probe/client-start', { method: 'POST' });
+        } catch (e) {
+          addTrace('启动失败: ' + e.message, 'err');
+        } finally {
+          btnStart.disabled = false;
+        }
+      });
 
       const { startBatchProbeClient } = await import('/src/controls/batch-probe-client.js');
       startBatchProbeClient({
@@ -429,17 +446,27 @@
           const total = state.totalSamples || 0;
           const done = state.completedSamples || 0;
           bannerProgress.textContent = `${done}/${total}`;
-          if (state.status === 'PAUSED') {
+          if (state.status === 'WAITING_FOR_CLIENT' || state.status === 'IDLE') {
+            btnStart.style.display = 'block';
+            btnStart.textContent = `▶ 开始自动探测 (${total} 项)`;
+            bannerText.textContent = `⏳ 等待点击开始 (${done}/${total}) — 不计入超时`;
+            statusBanner.className = 'status-banner status-running';
+          } else if (state.status === 'PAUSED') {
+            btnStart.style.display = 'block';
+            btnStart.textContent = `▶ 继续自动探测 (${done}/${total})`;
             bannerText.textContent = `⏸ 已暂停 (${done}/${total})`;
             statusBanner.className = 'status-banner status-running';
           } else if (state.status === 'COMPLETED') {
+            btnStart.style.display = 'none';
             bannerText.textContent = `✅ Batch Probe 完成 (${done}/${total})`;
             statusBanner.className = 'status-banner status-done';
           } else if (state.status === 'RUNNING' && state.currentSample) {
+            btnStart.style.display = 'none';
             lblCurrentItem.textContent = state.currentSample.relPath || state.currentSample.sampleId;
             bannerText.textContent = `正在探测 (${done + 1}/${total}): ${lblCurrentItem.textContent}`;
             statusBanner.className = 'status-banner status-running';
           } else {
+            btnStart.style.display = 'none';
             bannerText.textContent = `等待 Batch Probe 任务 (${state.status || 'IDLE'})...`;
           }
           if (progress) {

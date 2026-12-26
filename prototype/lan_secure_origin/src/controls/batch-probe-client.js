@@ -514,7 +514,7 @@ export function startBatchProbeClient({
   async function tick() {
     if (stopped || probing) return;
     try {
-      const res = await fetch('/api/batch-probe/state', { cache: 'no-store' });
+      const res = await fetch('/api/batch-probe/state?hb=1', { cache: 'no-store' });
       const state = await res.json();
       if (typeof onStateChange === 'function') onStateChange(state);
 
@@ -533,6 +533,13 @@ export function startBatchProbeClient({
         }
 
         probing = true;
+        try {
+          await fetch('/api/batch-probe/claim', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sampleId: sid })
+          });
+        } catch {}
         trace(`Probing ${sid} (L1${verifyL2 ? '+L2' : ''})...`, 'info');
         const result = await probeSampleVideo(videoEl, sample, {
           verifyL2,

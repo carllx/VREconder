@@ -18,6 +18,7 @@ import {
   summarizeBatchProbeResults,
   validateBatchProbeManifest
 } from './batch-probe-manifest.mjs';
+import { createMultiBatchProbeSession as createMultiBatchSessionImpl } from './multi-batch-probe-session.mjs';
 
 const PASS_VERDICTS = new Set(['PASS_VIDEO', 'PASS', 'PLAYABLE']);
 export const FAILURE_CATEGORIES = Object.freeze({
@@ -502,75 +503,7 @@ export function createRemoteBatchProbeSession({
   };
 }
 
-/** Auto-advances through multiple bounded batches (e.g., 16 = 2x8) in a single start() when checkpointed. Supports remote submitReport mode when probeSample is omitted. */
-export function createMultiBatchProbeSession({
-  batches = [], manifestIdPrefix = 'priority_probe', registryBaseDir, probeSample,
-  defaultTimeoutMs = DEFAULT_PROBE_TIMEOUT_MS, resumeFromCheckpoint = true, resolveMediaPath, getFingerprint
-} = {}) {
-  const metaById = new Map();
-  const validBatches = batches.filter((b) => Array.isArray(b) && b.length > 0).map((b, bi) => b.map((raw, si) => {
-    const relPath = String(raw.relPath || raw.path || '').trim() || null;
-    const filePath = raw.filePath || raw.fullPath || (relPath && typeof resolveMediaPath === 'function' ? resolveMediaPath(relPath) : null);
-    const fp = raw.fingerprintId || (filePath && typeof getFingerprint === 'function' ? getFingerprint(filePath)?.fingerprintId : null);
-    const id = String(raw.sampleId || raw.id || relPath || fp || `b${bi + 1}_s${si + 1}`).trim();
-    const streamUrl = String(raw.streamUrl || raw.url || (relPath ? `/video?path=${encodeURIComponent(relPath)}` : `/video?id=${encodeURIComponent(id)}`)).trim();
-    metaById.set(id, { relPath, filePath, fingerprintId: fp || null, category: raw.category });
-    return { ...raw, id, streamUrl, timeoutMs: raw.timeoutMs || defaultTimeoutMs };
-  }));
-  const totalSamples = validBatches.reduce((sum, b) => sum + b.length, 0);
-  const completedResults = [];
-  let currentBatchIndex = 0, status = totalSamples > 0 ? 'IDLE' : 'COMPLETED', activeRunner = null, startPromise = null, pendingSample = null;
-  const makeRemoteProbe = (entry, { signal }) => new Promise((resolve, reject) => {
-    const meta = metaById.get(entry.id) || {};
-    const onAbort = () => {
-      if (pendingSample?.sampleId === entry.id) pendingSample = null;
-      const err = new Error(`Sample "${entry.id}" timed out`); err.code = 'PROBE_TIMEOUT'; reject(err);
-    };
-    if (signal.aborted) return onAbort();
-    signal.addEventListener('abort', onAbort, { once: true });
-    pendingSample = {
-      sampleId: entry.id,
-      sampleInfo: { index: entry.index, sampleId: entry.id, id: entry.id, relPath: meta.relPath || entry.id, streamUrl: entry.streamUrl, category: meta.category || entry.category, fingerprintId: meta.fingerprintId, filePath: meta.filePath, timeoutMs: entry.timeoutMs },
-      resolve: (res) => { signal.removeEventListener('abort', onAbort); resolve(res); }
-    };
-  });
-  const executeAll = async () => {
-    status = 'RUNNING';
-    for (let idx = 0; idx < validBatches.length; idx += 1) {
-      currentBatchIndex = idx;
-      const mId = `${manifestIdPrefix}_b${idx + 1}`;
-      const persistPath = registryBaseDir ? path.join(registryBaseDir, `${mId}_checkpoint.json`) : null;
-      activeRunner = createBatchProbeRunner({
-        items: validBatches[idx], maxSamples: 8, manifestId: mId, defaultTimeoutMs, persistPath,
-        resumeFromCheckpoint, probeSample: typeof probeSample === 'function' ? probeSample : makeRemoteProbe
-      });
-      const done = await activeRunner.start();
-      completedResults.push(...done.results);
-      activeRunner = null;
-    }
-    status = 'COMPLETED'; pendingSample = null;
-    return { status, totalBatches: validBatches.length, totalSamples, completedSamples: completedResults.length, results: completedResults.slice(), summary: summarizeBatchProbeResults(completedResults) };
-  };
-  return {
-    registryBaseDir,
-    start() { return startPromise || (startPromise = totalSamples > 0 ? executeAll() : Promise.resolve({ status: 'COMPLETED', totalBatches: 0, totalSamples: 0, completedSamples: 0, results: [], summary: summarizeBatchProbeResults([]) })); },
-    pause: () => (activeRunner ? (status = activeRunner.pause() ? 'PAUSED' : status, status === 'PAUSED') : false),
-    resume: () => (activeRunner ? (activeRunner.resume() ? (status = 'RUNNING', true) : false) : false),
-    submitReport(sampleId, outcome) {
-      if (!pendingSample || pendingSample.sampleId !== sampleId) return { ok: false, error: `No active sample matching "${sampleId}"` };
-      const target = pendingSample; pendingSample = null; target.resolve(outcome);
-      return { ok: true, sampleInfo: target.sampleInfo };
-    },
-    getState() {
-      const live = activeRunner ? activeRunner.getState().results : [];
-      const results = completedResults.concat(live);
-      const curBatch = activeRunner ? activeRunner.getState() : null;
-      return {
-        manifestId: `${manifestIdPrefix}_b${Math.min(currentBatchIndex + 1, Math.max(1, validBatches.length))}`,
-        manifestIdPrefix, status: curBatch?.status === 'PAUSED' ? 'PAUSED' : status,
-        currentBatchIndex, totalBatches: validBatches.length, totalSamples,
-        completedSamples: results.length, currentSample: (status === 'RUNNING' && pendingSample) ? pendingSample.sampleInfo : null, results
-      };
-    }
-  };
+/** Auto-advances through multiple bounded batches (e.g., 16 = 2x8). Re-exports extracted session module. */
+export function createMultiBatchProbeSession(options = {}) {
+  return createMultiBatchSessionImpl(createBatchProbeRunner, options);
 }

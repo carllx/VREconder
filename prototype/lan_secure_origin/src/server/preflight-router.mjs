@@ -435,7 +435,24 @@ export function handlePreflightRoutes(req, res, pathname, __dirname, allowedRoot
   if (pathname.startsWith('/api/batch-probe/')) {
     if (!isLoopbackIp(req.socket?.remoteAddress) && !req.socket?.encrypted) return sendJson(res, 403, { error: 'Batch probe requires loopback or paired HTTPS' });
     if (pathname === '/api/batch-probe/state' && req.method === 'GET') {
+      if (activeBatchSession && typeof activeBatchSession.heartbeat === 'function' && req.url?.includes('hb=1')) activeBatchSession.heartbeat();
       return sendJson(res, 200, { ok: true, ...(activeBatchSession ? activeBatchSession.getState() : { status: 'IDLE', totalSamples: 0, completedSamples: 0, currentSample: null, results: [] }) });
+    }
+    if (pathname === '/api/batch-probe/client-start' && req.method === 'POST') {
+      if (!activeBatchSession) return sendJson(res, 409, { ok: false, error: 'No active batch probe session' });
+      if (typeof activeBatchSession.startByClient === 'function') void activeBatchSession.startByClient();
+      else if (typeof activeBatchSession.resume === 'function') activeBatchSession.resume();
+      setImmediate(() => sendJson(res, 200, { ok: true, ...activeBatchSession.getState() }));
+      return true;
+    }
+    if (pathname === '/api/batch-probe/claim' && req.method === 'POST') {
+      readJsonBody(req).then((p) => {
+        if (!activeBatchSession) return sendJson(res, 409, { ok: false, error: 'No active batch probe session' });
+        const sampleId = String(p.sampleId || p.id || '').trim();
+        const r = typeof activeBatchSession.claimSample === 'function' ? activeBatchSession.claimSample(sampleId) : { ok: true, sampleId };
+        return sendJson(res, r.ok ? 200 : 409, { ...r, ...activeBatchSession.getState() });
+      }).catch(err => sendJson(res, 400, { ok: false, error: err.message }));
+      return true;
     }
     if ((pathname === '/api/batch-probe/pause' || pathname === '/api/batch-probe/resume') && req.method === 'POST') {
       if (!activeBatchSession) return sendJson(res, 409, { ok: false, error: 'No active batch probe session' });

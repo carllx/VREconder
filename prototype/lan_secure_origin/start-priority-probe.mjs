@@ -201,7 +201,10 @@ export async function startPriorityProbeServer({
   disableHttps = false,
   manifestIdPrefix = 'priority_probe',
   resumeFromCheckpoint = true,
-  defaultTimeoutMs
+  defaultTimeoutMs = 60000,
+  waitForClientStart = true,
+  startTimeoutOnClaim = true,
+  clientDisconnectTimeoutMs = 15000
 } = {}) {
   const isolatedDataDir = dataDir ? path.resolve(dataDir) : fs.mkdtempSync(path.join(os.tmpdir(), 'vreconder-priority-probe-'));
   fs.mkdirSync(isolatedDataDir, { recursive: true });
@@ -211,11 +214,16 @@ export async function startPriorityProbeServer({
     manifestIdPrefix,
     registryBaseDir: isolatedDataDir,
     defaultTimeoutMs,
-    resumeFromCheckpoint
+    resumeFromCheckpoint,
+    waitForClientStart,
+    startTimeoutOnClaim,
+    clientDisconnectTimeoutMs
   });
   setActiveBatchProbeSession(session);
-  void session.start();
-  await new Promise((r) => setImmediate(r));
+  if (!waitForClientStart) {
+    void session.start();
+    await new Promise((r) => setImmediate(r));
+  }
 
   const srv = await createVreconderServer({
     host,
