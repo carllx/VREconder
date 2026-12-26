@@ -26,6 +26,8 @@ export class NormalizationEngine {
     this.journal = options.journal || new NormalizationJournal(options.journalPath || path.join(process.cwd(), 'prototype/lan_secure_origin/normalization_journal.json'));
     this.executionEnabled = options.executionEnabled ?? false; // Hard safety gate: disabled by default
     this.allowUncertifiedCandidate = options.allowUncertifiedCandidate ?? false; // Explicit candidate staging gate
+    this.keepBackup = options.keepBackup ?? false;
+    this.backupDir = options.backupDir ? path.resolve(options.backupDir) : null;
     this.allowedRoots = options.allowedRoots || null; // Optional isolation guard
     this.exactFileAuthorizer = options.exactFileAuthorizer || null;
     this.fileOps = options.fileOps || {}; // Fault injection hook
@@ -171,6 +173,70 @@ export class NormalizationEngine {
 
   async _handleJobCancellation(job, timeoutMs = 10000) {
     return this._cancelJobInternal(job, job.cancelReason || 'PLAYBACK_ACTIVE', timeoutMs);
+  }
+
+  _failWithRollback(job, errorMsg, { isSwapped = false, rollbackFailPrefix, safeErrorPrefix = null }) {
+    const rollback = executeRollback({
+      canonical: job.originalPath,
+      oldPath: job.oldPath,
+      partialPath: job.partialPath,
+      isSwapped,
+      initialFingerprint: job.initialFingerprint,
+      fileOps: this.fileOps
+    });
+    this.activeJob = null;
+    this.isProcessing = false;
+    if (!rollback.ok) {
+      this.status = EngineStatus.RECOVERY_BLOCKED;
+      this.journal.recordState(job.originalPath, NormalizationState.RECOVERY_REQUIRED, {
+        error: 'ROLLBACK_FAILED_RECOVERY_REQUIRED',
+        originalError: errorMsg,
+        rollbackError: rollback.error
+      });
+      return { ok: false, state: NormalizationState.RECOVERY_REQUIRED, error: `${rollbackFailPrefix}: ${rollback.error}` };
+    }
+    const meta = { error: safeErrorPrefix ? `${safeErrorPrefix}: ${errorMsg}` : errorMsg };
+    if (isSwapped) meta.rolledBack = true;
+    this.journal.recordState(job.originalPath, NormalizationState.FAILED_SAFE, meta);
+    this.status = EngineStatus.SAFE_IDLE;
+    return { ok: false, state: NormalizationState.FAILED_SAFE, error: errorMsg };
+  }
+
+  _retainBackup(job, replacementFingerprint) {
+    const f = this.fileOps;
+    const existsFn = f.existsSync || fs.existsSync;
+    const renameFn = f.renameSync || fs.renameSync;
+    const retainedAt = new Date().toISOString();
+    if (!existsFn(job.oldPath)) return { ok: false, error: 'Original backup missing before retention' };
+
+    let backupPath = job.oldPath;
+    if (this.backupDir) {
+      (f.mkdirSync || fs.mkdirSync)(this.backupDir, { recursive: true });
+      const ext = path.extname(job.originalPath);
+      const base = path.basename(job.originalPath, ext);
+      let dest = path.join(this.backupDir, `${base}${ext}.vreconder-old`);
+      if (existsFn(dest)) dest = path.join(this.backupDir, `${base}.${Date.now()}${ext}.vreconder-old`);
+      try {
+        renameFn(job.oldPath, dest);
+      } catch (err) {
+        if (err.code !== 'EXDEV') return { ok: false, error: err.message };
+        (f.copyFileSync || fs.copyFileSync)(job.oldPath, dest);
+        (f.unlinkSync || fs.unlinkSync)(job.oldPath);
+      }
+      backupPath = dest;
+      const manifestPath = path.join(this.backupDir, 'backup_manifest.json');
+      let manifest = { version: 1, entries: {} };
+      if (existsFn(manifestPath)) {
+        try { manifest = JSON.parse((f.readFileSync || fs.readFileSync)(manifestPath, 'utf8')); } catch (_) {}
+      }
+      manifest.entries[job.originalPath] = {
+        originalPath: job.originalPath, backupPath, initialFingerprint: job.initialFingerprint, replacementFingerprint, retainedAt
+      };
+      const tmp = `${manifestPath}.tmp`;
+      (f.writeFileSync || fs.writeFileSync)(tmp, JSON.stringify(manifest, null, 2), 'utf8');
+      renameFn(tmp, manifestPath);
+    }
+    return { ok: true, backupPath, retainedAt };
   }
 
   async processCandidate(originalPath) {
@@ -343,34 +409,8 @@ export class NormalizationEngine {
     });
 
     if (job.isCancelled || this.isPlaybackActive || !remuxResult.ok) {
-      if (job.isCancelled || this.isPlaybackActive) {
-        return this._handleJobCancellation(job);
-      }
-      const rollback = executeRollback({
-        canonical,
-        oldPath,
-        partialPath,
-        isSwapped: false,
-        initialFingerprint,
-        fileOps: this.fileOps
-      });
-      const err = remuxResult.error || 'Remux execution failed';
-      if (!rollback.ok) {
-        this.status = EngineStatus.RECOVERY_BLOCKED;
-        this.journal.recordState(canonical, NormalizationState.RECOVERY_REQUIRED, {
-          error: 'ROLLBACK_FAILED_RECOVERY_REQUIRED',
-          originalError: err,
-          rollbackError: rollback.error
-        });
-        this.activeJob = null;
-        this.isProcessing = false;
-        return { ok: false, state: NormalizationState.RECOVERY_REQUIRED, error: `Remux cleanup failed: ${rollback.error}` };
-      }
-      this.journal.recordState(canonical, NormalizationState.FAILED_SAFE, { error: err });
-      this.activeJob = null;
-      this.isProcessing = false;
-      this.status = EngineStatus.SAFE_IDLE;
-      return { ok: false, state: NormalizationState.FAILED_SAFE, error: err };
+      if (job.isCancelled || this.isPlaybackActive) return this._handleJobCancellation(job);
+      return this._failWithRollback(job, remuxResult.error || 'Remux execution failed', { isSwapped: false, rollbackFailPrefix: 'Remux cleanup failed' });
     }
 
     this.journal.recordState(canonical, NormalizationState.STRUCTURE_VERIFYING);
@@ -384,30 +424,7 @@ export class NormalizationEngine {
     }
 
     if (!structVerify.ok) {
-      const rollback = executeRollback({
-        canonical,
-        oldPath,
-        partialPath,
-        isSwapped: false,
-        initialFingerprint,
-        fileOps: this.fileOps
-      });
-      if (!rollback.ok) {
-        this.status = EngineStatus.RECOVERY_BLOCKED;
-        this.journal.recordState(canonical, NormalizationState.RECOVERY_REQUIRED, {
-          error: 'ROLLBACK_FAILED_RECOVERY_REQUIRED',
-          originalError: structVerify.reason,
-          rollbackError: rollback.error
-        });
-        this.activeJob = null;
-        this.isProcessing = false;
-        return { ok: false, state: NormalizationState.RECOVERY_REQUIRED, error: `Structure verify cleanup failed: ${rollback.error}` };
-      }
-      this.journal.recordState(canonical, NormalizationState.FAILED_SAFE, { error: structVerify.reason });
-      this.activeJob = null;
-      this.isProcessing = false;
-      this.status = EngineStatus.SAFE_IDLE;
-      return { ok: false, state: NormalizationState.FAILED_SAFE, error: structVerify.reason };
+      return this._failWithRollback(job, structVerify.reason, { isSwapped: false, rollbackFailPrefix: 'Structure verify cleanup failed' });
     }
 
     this.journal.recordState(canonical, NormalizationState.VERIFIED);
@@ -442,30 +459,7 @@ export class NormalizationEngine {
       (this.fileOps.renameSync || fs.renameSync)(canonical, oldPath);
       job.isSwapped = true;
     } catch (step1Err) {
-      const rollback = executeRollback({
-        canonical,
-        oldPath,
-        partialPath,
-        isSwapped: false,
-        initialFingerprint,
-        fileOps: this.fileOps
-      });
-      if (!rollback.ok) {
-        this.status = EngineStatus.RECOVERY_BLOCKED;
-        this.journal.recordState(canonical, NormalizationState.RECOVERY_REQUIRED, {
-          error: 'ROLLBACK_FAILED_RECOVERY_REQUIRED',
-          originalError: step1Err.message,
-          rollbackError: rollback.error
-        });
-        this.activeJob = null;
-        this.isProcessing = false;
-        return { ok: false, state: NormalizationState.RECOVERY_REQUIRED, error: `Swap step 1 cleanup failed: ${rollback.error}` };
-      }
-      this.journal.recordState(canonical, NormalizationState.FAILED_SAFE, { error: `Swap step 1 failed: ${step1Err.message}` });
-      this.activeJob = null;
-      this.isProcessing = false;
-      this.status = EngineStatus.SAFE_IDLE;
-      return { ok: false, state: NormalizationState.FAILED_SAFE, error: step1Err.message };
+      return this._failWithRollback(job, step1Err.message, { isSwapped: false, rollbackFailPrefix: 'Swap step 1 cleanup failed', safeErrorPrefix: 'Swap step 1 failed' });
     }
 
     this.journal.recordState(canonical, NormalizationState.SWAP_STEP2_RENAME_PARTIAL, { oldPath, canonical, initialFingerprint });
@@ -473,21 +467,7 @@ export class NormalizationEngine {
     try {
       (this.fileOps.renameSync || fs.renameSync)(partialPath, canonical);
     } catch (step2Err) {
-      const rollback = executeRollback({ canonical, oldPath, partialPath, isSwapped: true, initialFingerprint, fileOps: this.fileOps });
-      if (!rollback.ok) {
-        this.status = EngineStatus.RECOVERY_BLOCKED;
-        this.journal.recordState(canonical, NormalizationState.RECOVERY_REQUIRED, {
-          error: 'ROLLBACK_FAILED_RECOVERY_REQUIRED',
-          originalError: step2Err.message,
-          rollbackError: rollback.error
-        });
-        return { ok: false, state: NormalizationState.RECOVERY_REQUIRED, error: `Swap step 2 rollback failed: ${rollback.error}` };
-      }
-      this.journal.recordState(canonical, NormalizationState.FAILED_SAFE, { error: `Swap step 2 failed: ${step2Err.message}`, rolledBack: true });
-      this.activeJob = null;
-      this.isProcessing = false;
-      this.status = EngineStatus.SAFE_IDLE;
-      return { ok: false, state: NormalizationState.FAILED_SAFE, error: step2Err.message };
+      return this._failWithRollback(job, step2Err.message, { isSwapped: true, rollbackFailPrefix: 'Swap step 2 rollback failed', safeErrorPrefix: 'Swap step 2 failed' });
     }
 
     this.journal.recordState(canonical, NormalizationState.FINAL_VERIFYING, { initialFingerprint });
@@ -501,21 +481,7 @@ export class NormalizationEngine {
     }
 
     if (!finalVerify.ok) {
-      const rollback = executeRollback({ canonical, oldPath, partialPath, isSwapped: true, initialFingerprint, fileOps: this.fileOps });
-      if (!rollback.ok) {
-        this.status = EngineStatus.RECOVERY_BLOCKED;
-        this.journal.recordState(canonical, NormalizationState.RECOVERY_REQUIRED, {
-          error: 'ROLLBACK_FAILED_RECOVERY_REQUIRED',
-          originalError: finalVerify.reason,
-          rollbackError: rollback.error
-        });
-        return { ok: false, state: NormalizationState.RECOVERY_REQUIRED, error: `Final verify rollback failed: ${rollback.error}` };
-      }
-      this.journal.recordState(canonical, NormalizationState.FAILED_SAFE, { error: `Final verify failed: ${finalVerify.reason}`, rolledBack: true });
-      this.activeJob = null;
-      this.isProcessing = false;
-      this.status = EngineStatus.SAFE_IDLE;
-      return { ok: false, state: NormalizationState.FAILED_SAFE, error: finalVerify.reason };
+      return this._failWithRollback(job, finalVerify.reason, { isSwapped: true, rollbackFailPrefix: 'Final verify rollback failed', safeErrorPrefix: 'Final verify failed' });
     }
 
     const replacementFingerprint = this.getMediaFingerprint(canonical);
@@ -560,7 +526,24 @@ export class NormalizationEngine {
 
     let cleanupSuccess = true;
     let cleanupError = null;
-    if (fs.existsSync(oldPath)) {
+    const doneMeta = { completedAt: new Date().toISOString() };
+
+    if (this.keepBackup) {
+      try {
+        const retained = this._retainBackup(job, replacementFingerprint);
+        if (!retained.ok) {
+          cleanupSuccess = false;
+          cleanupError = retained.error;
+        } else {
+          doneMeta.backupRetained = true;
+          doneMeta.backupPath = retained.backupPath;
+          doneMeta.backupFingerprint = initialFingerprint;
+        }
+      } catch (retainErr) {
+        cleanupSuccess = false;
+        cleanupError = retainErr.message;
+      }
+    } else if (fs.existsSync(oldPath)) {
       try {
         (this.fileOps.unlinkSync || fs.unlinkSync)(oldPath);
       } catch (unlinkErr) {
@@ -583,10 +566,10 @@ export class NormalizationEngine {
       return { ok: false, state: NormalizationState.CLEANUP_PENDING, error: `Old backup cleanup failed: ${cleanupError}` };
     }
 
-    this.journal.recordState(canonical, NormalizationState.DONE, { completedAt: new Date().toISOString() });
+    this.journal.recordState(canonical, NormalizationState.DONE, doneMeta);
     this.activeJob = null;
     this.isProcessing = false;
     this.status = EngineStatus.SAFE_IDLE;
-    return { ok: true, state: NormalizationState.DONE };
+    return { ok: true, state: NormalizationState.DONE, ...(doneMeta.backupPath ? { backupPath: doneMeta.backupPath } : {}) };
   }
 }

@@ -30,6 +30,7 @@ export class ControllerInputProbe {
       lastMediaSessionAction: null
     };
     this.confirmTapTimer = null;
+    this.seenKeyEvents = (typeof WeakSet !== 'undefined') ? new WeakSet() : null;
 
     this.initListeners();
     this.initMediaSession();
@@ -67,6 +68,7 @@ export class ControllerInputProbe {
 
     // Focus Trap for iOS Safari Bluetooth Keyboard routing
     const trap = (typeof document !== 'undefined') ? document.getElementById('controllerFocusTrap') : null;
+    this._focusTrapEl = trap;
     const ensureFocus = () => {
       if (trap && document.activeElement !== trap) {
         try { trap.focus({ preventScroll: true }); } catch (e) {}
@@ -93,6 +95,10 @@ export class ControllerInputProbe {
 
     // 2. Keyboard Input Events (SHINECON / Mini VR remote keyboard mode)
     const onKey = (e, isDown) => {
+      if (this.seenKeyEvents) {
+        if (this.seenKeyEvents.has(e)) return;
+        this.seenKeyEvents.add(e);
+      }
       const info = {
         type: isDown ? 'keydown' : 'keyup',
         key: e.key,
@@ -190,8 +196,17 @@ export class ControllerInputProbe {
     showFeedbackToast(`${label} ${effMm.toFixed(1)} mm`);
   }
 
+  focusTrap() {
+    if (this._focusTrapEl && typeof document !== 'undefined' && document.activeElement !== this._focusTrapEl) {
+      try { this._focusTrapEl.focus({ preventScroll: true }); } catch (e) {}
+    }
+  }
+
   initMediaSession() {
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
+      logEvent('MEDIA_SESSION_UNSUPPORTED', { hasNavigator: typeof navigator !== 'undefined' });
+      return;
+    }
 
     const actions = [
       ['play', () => this.handleMediaAction('play')],
@@ -203,11 +218,14 @@ export class ControllerInputProbe {
       ['stop', () => this.handleMediaAction('stop')]
     ];
 
+    let bound = 0;
     for (const [actionName, handler] of actions) {
       try {
         navigator.mediaSession.setActionHandler(actionName, handler);
+        bound++;
       } catch (e) {}
     }
+    logEvent('MEDIA_SESSION_READY', { boundActions: bound });
   }
 
   handleMediaAction(action, details = null) {
@@ -244,6 +262,25 @@ export class ControllerInputProbe {
     logEvent(type, data);
   }
 
+  handleGamepadButtonAction(buttonIndex) {
+    if (!this.commandModel) return;
+    switch (buttonIndex) {
+      case 0: this.commandModel.playPause(); break;
+      case 1: this.commandModel.toggleControls(); break;
+      case 2: this.commandModel.seekBackward(10); break;
+      case 3: this.commandModel.seekForward(10); break;
+      case 4: this.commandModel.previous(); break;
+      case 5: this.commandModel.next(); break;
+      case 8: this.commandModel.toggleControls(); break;
+      case 9: this.commandModel.recenter(true); break;
+      case 12: this.adjustDistance(+0.001); break;
+      case 13: this.adjustDistance(-0.001); break;
+      case 14: this.commandModel.seekBackward(10); break;
+      case 15: this.commandModel.seekForward(10); break;
+      default: break;
+    }
+  }
+
   // Polling loop for Gamepad states (called in renderLoop / 60Hz)
   pollGamepads() {
     if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') return;
@@ -255,6 +292,21 @@ export class ControllerInputProbe {
     for (let i = 0; i < gamepads.length; i++) {
       const gp = gamepads[i];
       if (!gp) continue;
+
+      const gpId = gp.id || 'Generic Gamepad';
+      if (!this.gamepadConnected || this.lastGamepadId !== gpId) {
+        this.gamepadConnected = true;
+        this.lastGamepadId = gpId;
+        this.recordEvent('GAMEPAD_DETECTED_BY_POLL', {
+          id: gp.id,
+          index: gp.index,
+          mapping: gp.mapping,
+          connected: gp.connected,
+          buttonsCount: gp.buttons ? gp.buttons.length : 0,
+          axesCount: gp.axes ? gp.axes.length : 0
+        });
+        showFeedbackToast(`🎮 Gamepad 已就绪: ${gpId}`);
+      }
 
       activeList.push({
         id: gp.id,
@@ -281,6 +333,7 @@ export class ControllerInputProbe {
           if (btn.pressed && !wasPressed) {
             this.lastButtonStates[key] = true;
             this.recordEvent('GAMEPAD_BUTTON_DOWN', { gamepadIndex: gp.index, buttonIndex: b, value: btn.value });
+            this.handleGamepadButtonAction(b);
           } else if (!btn.pressed && wasPressed) {
             this.lastButtonStates[key] = false;
             this.recordEvent('GAMEPAD_BUTTON_UP', { gamepadIndex: gp.index, buttonIndex: b, value: btn.value });
@@ -302,6 +355,9 @@ export class ControllerInputProbe {
       }
     }
 
+    if (activeList.length === 0 && this.gamepadConnected) {
+      this.gamepadConnected = false;
+    }
     this.activeInputs.gamepads = activeList;
   }
 

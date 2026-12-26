@@ -149,6 +149,15 @@ export function createBatchProbeRunner({
   };
 
   let activePromise = null;
+  let paused = false;
+  let resumeWaiters = [];
+
+  function waitIfPaused() {
+    if (!paused) return Promise.resolve();
+    return new Promise((resolve) => {
+      resumeWaiters.push(resolve);
+    });
+  }
 
   function emit(eventName, payload) {
     safeNotify(onProgress, { event: eventName, ...payload });
@@ -177,6 +186,7 @@ export function createBatchProbeRunner({
     emit('batch_probe_started', { manifestId: state.manifestId, totalSamples: state.totalSamples, startedAt: state.startedAt });
 
     for (let i = 0; i < manifest.entries.length; i += 1) {
+      await waitIfPaused();
       const entry = manifest.entries[i];
       const timeoutMs = Number.isFinite(entry.timeoutMs) && entry.timeoutMs > 0 ? entry.timeoutMs : defaultTimeoutMs;
       emit('batch_probe_sample_start', {
@@ -241,10 +251,114 @@ export function createBatchProbeRunner({
     start() {
       if (!activePromise) activePromise = executeSequential();
       return activePromise;
+    },
+    pause() {
+      if (state.status !== 'RUNNING') return false;
+      paused = true;
+      state.status = 'PAUSED';
+      void persistRecord(null);
+      emit('batch_probe_paused', { manifestId: state.manifestId, completedSamples: state.completedSamples });
+      return true;
+    },
+    resume() {
+      if (state.status !== 'PAUSED') return false;
+      paused = false;
+      state.status = 'RUNNING';
+      const waiters = resumeWaiters.splice(0, resumeWaiters.length);
+      waiters.forEach((fn) => fn());
+      void persistRecord(null);
+      emit('batch_probe_resumed', { manifestId: state.manifestId, completedSamples: state.completedSamples });
+      return true;
     }
   };
 }
 
 export function runBatchProbe(options) {
   return createBatchProbeRunner(options).start();
+}
+
+export function createRemoteBatchProbeSession({
+  items = [],
+  manifestId,
+  timeoutMs,
+  maxSamples = 8,
+  registryBaseDir,
+  loadRegistry,
+  resolveMediaPath,
+  getFingerprint
+} = {}) {
+  const registry = typeof loadRegistry === 'function' ? loadRegistry(registryBaseDir) : new Map();
+  const metaById = new Map();
+  const pendingItems = [];
+  let dedupedCount = 0;
+
+  for (const raw of items) {
+    if (!raw || typeof raw !== 'object') continue;
+    const relPath = String(raw.relPath || raw.path || '').trim() || null;
+    const filePath = raw.filePath || raw.fullPath || (relPath && typeof resolveMediaPath === 'function' ? resolveMediaPath(relPath) : null);
+    const fp = raw.fingerprintId || (filePath && typeof getFingerprint === 'function' ? getFingerprint(filePath)?.fingerprintId : null);
+    if (fp && registry.has(fp)) { dedupedCount += 1; continue; }
+    const id = String(raw.sampleId || raw.id || relPath || fp || `sample_${pendingItems.length}`).trim();
+    const streamUrl = String(raw.streamUrl || raw.url || (relPath ? `/video?path=${encodeURIComponent(relPath)}` : '')).trim();
+    if (!streamUrl) continue;
+    metaById.set(id, { relPath, filePath, fingerprintId: fp || null });
+    pendingItems.push({ ...raw, id, streamUrl, timeoutMs: raw.timeoutMs || timeoutMs });
+  }
+
+  if (pendingItems.length === 0) {
+    const emptyState = {
+      manifestId: manifestId || `batch_probe_${Date.now()}`, status: 'COMPLETED',
+      totalSamples: 0, completedSamples: 0, dedupedCount, totalCandidates: items.length,
+      currentSample: null, results: [], summary: summarizeBatchProbeResults([])
+    };
+    return {
+      registryBaseDir, getState: () => ({ ...emptyState }), start: () => Promise.resolve(emptyState),
+      pause: () => false, resume: () => false, submitReport: () => ({ ok: false, error: 'No pending samples' })
+    };
+  }
+
+  let pendingSample = null;
+  const runner = createBatchProbeRunner({
+    items: pendingItems, maxSamples, manifestId,
+    defaultTimeoutMs: timeoutMs || DEFAULT_PROBE_TIMEOUT_MS,
+    persistPath: registryBaseDir ? path.join(registryBaseDir, 'batch_probe_checkpoint.json') : null,
+    probeSample: (entry, { signal }) => new Promise((resolve, reject) => {
+      const meta = metaById.get(entry.id) || {};
+      const onAbort = () => {
+        if (pendingSample && pendingSample.sampleId === entry.id) pendingSample = null;
+        const err = new Error(`Sample "${entry.id}" timed out`);
+        err.code = 'PROBE_TIMEOUT';
+        reject(err);
+      };
+      if (signal.aborted) return onAbort();
+      signal.addEventListener('abort', onAbort, { once: true });
+      pendingSample = {
+        sampleId: entry.id,
+        sampleInfo: {
+          index: entry.index, sampleId: entry.id, id: entry.id, relPath: meta.relPath || entry.id,
+          streamUrl: entry.streamUrl, category: entry.category, fingerprintId: meta.fingerprintId,
+          filePath: meta.filePath, timeoutMs: entry.timeoutMs
+        },
+        resolve: (res) => { signal.removeEventListener('abort', onAbort); resolve(res); }
+      };
+    })
+  });
+
+  return {
+    registryBaseDir,
+    start: () => runner.start(),
+    pause: () => runner.pause(),
+    resume: () => runner.resume(),
+    getState: () => {
+      const s = runner.getState();
+      return { ...s, dedupedCount, totalCandidates: items.length, currentSample: (s.status === 'RUNNING' && pendingSample) ? pendingSample.sampleInfo : null };
+    },
+    submitReport: (sampleId, outcome) => {
+      if (!pendingSample || pendingSample.sampleId !== sampleId) return { ok: false, error: `No active sample matching "${sampleId}"` };
+      const target = pendingSample;
+      pendingSample = null;
+      target.resolve(outcome);
+      return { ok: true, sampleInfo: target.sampleInfo };
+    }
+  };
 }

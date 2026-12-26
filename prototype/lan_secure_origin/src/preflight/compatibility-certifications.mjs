@@ -9,7 +9,7 @@
  * They do NOT grant destructive-normalization execution authorization.
  */
 
-import { EXACT_CERTIFIED_BUCKETS } from '../normalization/repair-rules.mjs';
+import { EXACT_CERTIFIED_BUCKETS, PROMOTED_PHYSICAL_REPAIR_BUCKETS } from '../normalization/repair-rules.mjs';
 
 export const CompatibilityIntent = {
   DIRECT_PLAY: 'DIRECT_PLAY',
@@ -68,7 +68,7 @@ export const CERTIFIED_DIRECT_PLAY_ENVELOPES = [
 /**
  * Base certified repair buckets reused from repair-rules.mjs.
  */
-const BASE_REPAIR_BUCKETS = EXACT_CERTIFIED_BUCKETS.map(b => ({
+const BASE_REPAIR_BUCKETS = [...EXACT_CERTIFIED_BUCKETS, ...PROMOTED_PHYSICAL_REPAIR_BUCKETS].map(b => ({
   envelopeId: b.bucketId,
   name: b.name,
   intent: CompatibilityIntent.REPAIR_EVIDENCE,
@@ -83,6 +83,7 @@ const BASE_REPAIR_BUCKETS = EXACT_CERTIFIED_BUCKETS.map(b => ({
   rFps: b.rFps,
   avgFps: b.avgFps,
   ext: b.ext || '.mp4',
+  ...(b.moovLocation ? { moovLocation: b.moovLocation } : {}),
   videoCount: 1,
   audioCount: 1,
   chapterCount: 0,
@@ -114,27 +115,6 @@ const EXTENDED_REPAIR_ENVELOPES = [
     audioCount: 1,
     chapterCount: '>0',
     provenBy: 'Physical iPhone Safari multi-representative chapter repair (Kosaka/Fujita/URVRSP203)'
-  },
-  // Historical Envelope A (pop 29)
-  {
-    envelopeId: 'HISTORIC_ENVELOPE_A_4320x2160_60000_1001_MAIN_L180',
-    name: '4320x2160 Main L180 8-bit ~59.94fps',
-    intent: CompatibilityIntent.REPAIR_EVIDENCE,
-    ruleId: 'hevc-mp4-hev1-to-hvc1-streamcopy-v1',
-    codec: 'hevc',
-    codecTag: 'hev1',
-    profile: 'Main',
-    level: 180,
-    bitDepth: 8,
-    width: 4320,
-    height: 2160,
-    rFps: '60000/1001',
-    avgFps: '60000/1001',
-    ext: '.mp4',
-    videoCount: 1,
-    audioCount: 1,
-    chapterCount: 0,
-    provenBy: 'Historical physical matrix Envelope A'
   },
   // Historical Envelope B (pop 75)
   {
@@ -178,28 +158,6 @@ const EXTENDED_REPAIR_ENVELOPES = [
     chapterCount: 0,
     provenBy: 'Probe-5B physical matrix (MEDIA-0065 / MEDIA-0066)'
   },
-  // Probe-8B (pop 35)
-  {
-    envelopeId: 'PROBE8B_4320x2160_60_1_MAIN_L180_MOOV_FIRST',
-    name: '4320x2160 Main L180 8-bit 60fps moov_first',
-    intent: CompatibilityIntent.REPAIR_EVIDENCE,
-    ruleId: 'hevc-mp4-hev1-to-hvc1-streamcopy-v1',
-    codec: 'hevc',
-    codecTag: 'hev1',
-    profile: 'Main',
-    level: 180,
-    bitDepth: 8,
-    width: 4320,
-    height: 2160,
-    rFps: '60/1',
-    avgFps: '60/1',
-    ext: '.mp4',
-    moovLocation: 'moov_first',
-    videoCount: 1,
-    audioCount: 1,
-    chapterCount: 0,
-    provenBy: 'Probe-8B physical matrix (MEDIA-0056 / MEDIA-0057)'
-  },
   // Probe-9 (pop 6)
   {
     envelopeId: 'PROBE9_3024x1512_60_1_MAIN10_L153_MOOV_FIRST',
@@ -221,28 +179,6 @@ const EXTENDED_REPAIR_ENVELOPES = [
     audioCount: 1,
     chapterCount: 0,
     provenBy: 'Probe-9 physical matrix (MEDIA-0277 / MEDIA-0282)'
-  },
-  // Slot B2 (pop 8)
-  {
-    envelopeId: 'SLOT_B2_4320x2160_60_1_MAIN_L180_MDAT_FIRST',
-    name: '4320x2160 Main L180 8-bit 60fps mdat_first',
-    intent: CompatibilityIntent.REPAIR_EVIDENCE,
-    ruleId: 'hevc-mp4-hev1-to-hvc1-streamcopy-v1',
-    codec: 'hevc',
-    codecTag: 'hev1',
-    profile: 'Main',
-    level: 180,
-    bitDepth: 8,
-    width: 4320,
-    height: 2160,
-    rFps: '60/1',
-    avgFps: '60/1',
-    ext: '.mp4',
-    moovLocation: 'mdat_first',
-    videoCount: 1,
-    audioCount: 1,
-    chapterCount: 0,
-    provenBy: 'Slot B2 physical matrix (KAVR233 dual-rep)'
   },
   // Slot C2 (pop 6)
   {
@@ -288,28 +224,6 @@ const EXTENDED_REPAIR_ENVELOPES = [
     chapterCount: 0,
     provenBy: 'Slot D2 physical matrix (AA4 dual-rep)'
   },
-  // NEW Envelope A (pop 5)
-  {
-    envelopeId: 'NEW_ENVELOPE_A_4320x2160_2997_50_MAIN_L180_MOOV_FIRST',
-    name: '4320x2160 Main L180 8-bit ~59.94fps moov_first',
-    intent: CompatibilityIntent.REPAIR_EVIDENCE,
-    ruleId: 'hevc-mp4-hev1-to-hvc1-streamcopy-v1',
-    codec: 'hevc',
-    codecTag: 'hev1',
-    profile: 'Main',
-    level: 180,
-    bitDepth: 8,
-    width: 4320,
-    height: 2160,
-    rFps: '2997/50',
-    avgFps: '2997/50',
-    ext: '.mp4',
-    moovLocation: 'moov_first',
-    videoCount: 1,
-    audioCount: 1,
-    chapterCount: 0,
-    provenBy: 'Accepted 6-representative matrix Envelope A (Mihara / Misaki)'
-  },
   // NEW Envelope B (pop 3)
   {
     envelopeId: 'NEW_ENVELOPE_B_4320x2160_60000_1001_MAIN10_L180_MOOV_FIRST',
@@ -331,28 +245,6 @@ const EXTENDED_REPAIR_ENVELOPES = [
     audioCount: 1,
     chapterCount: 0,
     provenBy: 'Accepted 6-representative matrix Envelope B (Yamagishi / Kurumi)'
-  },
-  // NEW Envelope C (pop 2)
-  {
-    envelopeId: 'NEW_ENVELOPE_C_4096x2048_60_1_MAIN_L153_MOOV_FIRST',
-    name: '4096x2048 Main L153 8-bit 60fps moov_first',
-    intent: CompatibilityIntent.REPAIR_EVIDENCE,
-    ruleId: 'hevc-mp4-hev1-to-hvc1-streamcopy-v1',
-    codec: 'hevc',
-    codecTag: 'hev1',
-    profile: 'Main',
-    level: 153,
-    bitDepth: 8,
-    width: 4096,
-    height: 2048,
-    rFps: '60/1',
-    avgFps: '60/1',
-    ext: '.mp4',
-    moovLocation: 'moov_first',
-    videoCount: 1,
-    audioCount: 1,
-    chapterCount: 0,
-    provenBy: 'Accepted 6-representative matrix Envelope C (Ellie Nova dual-rep)'
   }
 ];
 

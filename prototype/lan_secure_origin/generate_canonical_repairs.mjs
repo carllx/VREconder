@@ -3,32 +3,12 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execSync } from 'node:child_process';
 import { getMediaFingerprint } from './generate_asset_manifest.mjs';
+import { verifyNormalizedOutput } from './src/normalization/verifier.mjs';
 
 const RUN_ID = '20260910_canonical_repair_probe';
 const PROBE_OUTPUT_DIR = path.normalize(`G:\\VREconder_Repair_Probe\\issue-21\\${RUN_ID}`);
 const MANIFEST_PATH = 'prototype/lan_secure_origin/asset_integrity_cleanup_manifest.json';
 const REPAIR_MANIFEST_PATH = 'prototype/lan_secure_origin/canonical_repair_manifest.json';
-
-function computeStreamMd5(filePath) {
-  try {
-    const vOut = execSync(`ffmpeg -v error -i "${filePath}" -map 0:v:0 -c copy -f md5 -`, {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore']
-    }).trim();
-    let aOut = null;
-    try {
-      aOut = execSync(`ffmpeg -i "${filePath}" -map 0:a:0 -c copy -f md5 -`, {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore']
-      }).trim();
-    } catch (e) {
-      aOut = 'NO_AUDIO_STREAM';
-    }
-    return { vMd5: vOut, aMd5: aOut };
-  } catch (err) {
-    return null;
-  }
-}
 
 export async function generateCanonicalRepairManifest() {
   console.log('=== ISSUE #21 CANONICAL REPAIR MANIFEST GENERATION ===');
@@ -115,24 +95,25 @@ export async function generateCanonicalRepairManifest() {
       }
       hvc1DerivativesCreated++;
 
-      // Verify A/V equivalence
-      console.log(`  Verifying A/V elementary stream equivalence...`);
-      const origMd5 = computeStreamMd5(item.candidatePath);
-      const derivMd5 = computeStreamMd5(targetDerivativePath);
+      // Verify structural invariants, packet counts, stream MD5s, and moov_first placement
+      console.log(`  Verifying normalized output (requireMoovFirst: true)...`);
+      const verifyResult = await verifyNormalizedOutput(
+        item.candidatePath,
+        targetDerivativePath,
+        { expectedOutputTag: 'hvc1', requireMoovFirst: true },
+        { requireMoovFirst: true }
+      );
 
-      const vMatch = origMd5 && derivMd5 && (origMd5.vMd5 === derivMd5.vMd5);
-      const aMatch = origMd5 && derivMd5 && (origMd5.aMd5 === derivMd5.aMd5 || origMd5.aMd5 === 'NO_AUDIO_STREAM');
-
-      if (!vMatch || !aMatch) {
-        throw new Error(`Stream MD5 mismatch for derivative ${targetDerivativeName}! vMatch=${vMatch}, aMatch=${aMatch}`);
+      if (!verifyResult.ok) {
+        throw new Error(`Verification failed for derivative ${targetDerivativeName}: ${verifyResult.reason}`);
       }
 
       const derivStat = fs.statSync(targetDerivativePath);
       details = {
         derivativePath: targetDerivativePath,
         derivativeSizeBytes: derivStat.size,
-        videoMd5Match: vMatch,
-        audioMd5Match: aMatch,
+        verificationPassed: true,
+        verificationDetails: verifyResult.details,
         streamEquivalenceVerified: true,
         testUrlPath: `/api/health/video?path=${encodeURIComponent(targetDerivativePath)}`
       };

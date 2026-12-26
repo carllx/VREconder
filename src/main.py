@@ -14,9 +14,18 @@ from utils.network_share import NetworkShareCLI
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 from utils.progress_monitor import ProgressLogger
+try:
+    from utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+except ImportError:
+    from src.utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
 
 def split_encode_merge(config, input_file, output_file, segment_duration, encoder_type, quality_preset, max_workers, temp_dir, skip_split_encode=False, force_4k=False):
     logger = logging.getLogger(__name__)
+    try:
+        pre_encode_check(input_file)
+    except MediaGateError as e:
+        logger.error(f"Pre-encode check failed: {e}")
+        return False
     splitter = VideoSplitter(config)
     encoder = HEVCEncoder(config)
     # 统一中间目录
@@ -162,10 +171,11 @@ def split_encode_merge(config, input_file, output_file, segment_duration, encode
     concat_list = encoded_dir / "concat_list.txt"
     with open(concat_list, 'w', encoding='utf-8') as f:
         for ef in encoded_files:
-            f.write(f"file '{ef.replace('\\', '/').replace("'", "'\\''")}'\n")
+            escaped_ef = ef.replace("\\", "/").replace("'", "'\\''")
+            f.write(f"file '{escaped_ef}'\n")
     merge_cmd = [
         'ffmpeg', '-y', '-f', 'concat', '-safe', '0',
-        '-i', str(concat_list), '-c', 'copy', str(output_file)
+        '-i', str(concat_list), '-c', 'copy', '-movflags', '+faststart', str(output_file)
     ]
     import subprocess
     result = subprocess.run(merge_cmd, capture_output=True, text=True)
@@ -174,6 +184,11 @@ def split_encode_merge(config, input_file, output_file, segment_duration, encode
         return False
     if not output_file.exists() or output_file.stat().st_size == 0:
         logger.error("合并失败: 输出文件为空或未生成")
+        return False
+    try:
+        post_output_gate(output_file, require_hvc1=True, require_faststart=True)
+    except MediaGateError as e:
+        logger.error(f"Post-output gate failed: {e}")
         return False
     logger.info(f"合并完成: {output_file}")
     return True

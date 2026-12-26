@@ -27,9 +27,13 @@ VREconder/
 │   │   └── dash_merger.py    # DASH视频分段合并器 (已测试验证)
 │   ├── config/               # 配置管理
 │   └── utils/                # 内部工具
+│       └── media_gate.py     # FFprobe预检与输出门禁 (hvc1/faststart)
+├── prototype/
+│   └── lan_secure_origin/    # 局域网HTTPS VR播放器原型与媒体准入/归一化引擎
 ├── config/                   # 配置文件
 │   └── settings.yaml
 └── docs/                     # 文档目录
+    └── media-compatibility-kb.md # iOS Safari 媒体兼容性与输出门禁 SSOT
 ```
 
 ## 🎯 架构设计原则
@@ -69,10 +73,17 @@ VREconder/
 - **config_validator.py**: 配置文件验证和示例生成
 
 ### 4. 核心处理模块 (`src/`)
-- **encoders/**: 视频编码器实现
+- **encoders/**: 视频编码器实现（集成 `media_gate` 预检与 `hvc1`/`faststart` 输出门禁）
 - **processors/**: 视频处理器
 - **classifiers/**: 视频分类器
 - **combiners/dash_merger.py**: DASH视频分段合并器 (已测试验证)
+- **utils/media_gate.py**: 基于 `ffprobe` 与 MP4 原子扫描的预检及 fail-closed 输出门禁
+
+### 5. LAN VR 播放器与媒体准入原型 (`prototype/lan_secure_origin/`)
+- **HTTPS / HTTP 206 Range 服务**: 为 iOS Safari 提供局域网安全源与大文件分片流式传输
+- **Intake Preflight & Certifications**: 基于 `compatibility-certifications.mjs` 与 `intake-preflight.mjs` 的播放准入判定
+- **NormalizationEngine & Verifier**: 事务化 `hev1 -> hvc1` 无损重封装、流级校验与 `DeviceProbeCache` 持久化
+- **兼容性知识库**: 详细规则、实测矩阵与门禁标准见 [docs/media-compatibility-kb.md](media-compatibility-kb.md)
 
 ## 🚀 架构优势
 

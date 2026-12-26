@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
-import { probeMediaFacts } from './ffprobe-facts.mjs';
+import { probeMediaFacts, inspectMoovPlacement } from './ffprobe-facts.mjs';
 
 /**
  * Runs fast lossless container and packet-level demux integrity check using stream-copy.
@@ -210,6 +210,28 @@ export async function verifyNormalizedOutput(originalPath, outputPath, expectedR
   const primaryOutVideo = (outFacts.videoStreams && outFacts.videoStreams[0]) || outFacts.video;
   if ((primaryOutVideo.codecTag || '').toLowerCase() !== expectedTag.toLowerCase()) {
     return { ok: false, reason: `Target tag requirement not met: expected ${expectedTag}, got ${primaryOutVideo.codecTag}`, details: { primaryOutVideo } };
+  }
+
+  // 3b. Optional FastStart (moov_first) placement gate
+  const requireMoovFirst = Boolean(
+    options.requireMoovFirst === true ||
+    expectedRule?.requireMoovFirst === true ||
+    expectedRule?.moovLocation === 'moov_first' ||
+    expectedRule?.matchedBucket?.moovLocation === 'moov_first'
+  );
+  if (requireMoovFirst) {
+    const inspectMoov = options.inspectMoovPlacement || inspectMoovPlacement;
+    let moovLocation = outFacts.moovLocation;
+    if (!moovLocation || moovLocation === 'unknown' || (!options.outFacts && !options.mockOutFacts)) {
+      moovLocation = await inspectMoov(outputPath);
+    }
+    if (moovLocation !== 'moov_first') {
+      return {
+        ok: false,
+        reason: `Faststart moov_first requirement not met: got ${moovLocation || 'unknown'}`,
+        details: { moovLocation: moovLocation || 'unknown', requireMoovFirst: true }
+      };
+    }
   }
 
   if (options.isCancelled?.()) {

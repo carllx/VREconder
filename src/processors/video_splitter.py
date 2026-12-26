@@ -19,6 +19,10 @@ from utils.progress_monitor import ProgressLogger
 import threading
 from utils.dynamic_worker_pool import DynamicWorkerPool
 from utils.ffmpeg_detector import detect_ffmpeg_path
+try:
+    from utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+except ImportError:
+    from src.utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
 
 
 @dataclass
@@ -151,6 +155,7 @@ class VideoSplitter:
         try:
             segment.status = "processing"
             self.logger.info(f"Processing segment {segment.segment_index}: {segment.start_time:.2f}s - {segment.end_time:.2f}s")
+            pre_encode_check(segment.input_file)
             
             if skip_encode:
                 # 只分割，不重新编码（快速模式）
@@ -161,6 +166,7 @@ class VideoSplitter:
                     '-t', str(segment.duration),
                     '-i', str(segment.input_file),
                     '-c', 'copy',  # 直接复制，不重新编码
+                    '-movflags', '+faststart',
                     '-y', str(segment.output_file)
                 ]
             else:
@@ -180,7 +186,9 @@ class VideoSplitter:
                     '-c:v', encoder_type,
                     '-crf', str(crf),
                     '-preset', preset,
+                    '-tag:v', 'hvc1',
                     '-c:a', 'copy',
+                    '-movflags', '+faststart',
                     '-y', str(segment.output_file)
                 ]
                 # hevc_nvenc 兼容参数
@@ -196,6 +204,11 @@ class VideoSplitter:
             
             # Verify output file
             if segment.output_file.exists() and segment.output_file.stat().st_size > 0:
+                post_output_gate(
+                    segment.output_file,
+                    require_hvc1=(not skip_encode),
+                    require_faststart=True,
+                )
                 segment.status = "completed"
                 self.logger.info(f"[SUCCESS] Segment {segment.segment_index} completed: {segment.output_file}")
                 return True
@@ -344,6 +357,7 @@ class VideoSplitter:
                 '-safe', '0',
                 '-i', str(file_list_path),
                 '-c', 'copy',
+                '-movflags', '+faststart',
                 '-y',
                 str(output_path)
             ]
@@ -355,6 +369,7 @@ class VideoSplitter:
             file_list_path.unlink(missing_ok=True)
             
             if output_path.exists() and output_path.stat().st_size > 0:
+                post_output_gate(output_path, require_hvc1=True, require_faststart=True)
                 self.logger.info(f"✅ Merge completed: {output_path}")
                 return True
             else:

@@ -7,11 +7,32 @@ import { DeviceProbeCache, hydrateDeviceProbeCacheFromRegistry } from '../prefli
 import { preflightIncomingMedia } from '../preflight/intake-preflight.mjs';
 import { getMediaFingerprint } from '../normalization/fingerprint.mjs';
 import { recordIncident } from '../telemetry/incident-store.mjs';
+import { isLoopbackIp } from './cert-helper.mjs';
+import { createRemoteBatchProbeSession } from './batch-probe-runner.mjs';
+import { loadHealthRegistry, recordHealthResult } from '../health/media-health-store.mjs';
 
 const PROTOTYPE_BASE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const probeCache = new DeviceProbeCache();
 const engine = new NormalizationEngine({ executionEnabled: false });
 const admissionCache = new Map();
+let activeBatchSession = null;
+
+function sendJson(res, status, data) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache, no-store' });
+  res.end(JSON.stringify(data));
+  return true;
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      try { resolve(body ? JSON.parse(body) : {}); } catch (e) { reject(e); }
+    });
+    req.on('error', reject);
+  });
+}
 
 export function hydrateAdmissionFromRegistry(options = {}) {
   const targetCache = options.probeCache || probeCache;
@@ -366,6 +387,66 @@ export function handlePreflightRoutes(req, res, pathname, __dirname, allowedRoot
     return true;
   }
 
+  // 9. Remote iPhone Batch-Probe endpoints
+  if (pathname.startsWith('/api/batch-probe/')) {
+    if (!isLoopbackIp(req.socket?.remoteAddress) && !req.socket?.encrypted) return sendJson(res, 403, { error: 'Batch probe requires loopback or paired HTTPS' });
+    if (pathname === '/api/batch-probe/state' && req.method === 'GET') {
+      return sendJson(res, 200, { ok: true, ...(activeBatchSession ? activeBatchSession.getState() : { status: 'IDLE', totalSamples: 0, completedSamples: 0, currentSample: null, results: [] }) });
+    }
+    if ((pathname === '/api/batch-probe/pause' || pathname === '/api/batch-probe/resume') && req.method === 'POST') {
+      if (!activeBatchSession) return sendJson(res, 409, { ok: false, error: 'No active batch probe session' });
+      const ok = pathname.endsWith('/pause') ? activeBatchSession.pause() : activeBatchSession.resume();
+      return sendJson(res, 200, { ok, ...activeBatchSession.getState() });
+    }
+    if (pathname === '/api/batch-probe/start' && req.method === 'POST') {
+      readJsonBody(req).then((p) => {
+        if (!Array.isArray(p.items)) return sendJson(res, 400, { ok: false, error: 'items array is required' });
+        const baseDir = p.registryBaseDir ? path.resolve(p.registryBaseDir) : PROTOTYPE_BASE_DIR;
+        activeBatchSession = createRemoteBatchProbeSession({
+          items: p.items, manifestId: p.manifestId, timeoutMs: p.timeoutMs, maxSamples: p.maxSamples || 8,
+          registryBaseDir: baseDir, loadRegistry: loadHealthRegistry, resolveMediaPath, getFingerprint: getMediaFingerprint
+        });
+        void activeBatchSession.start();
+        return sendJson(res, 200, { ok: true, ...activeBatchSession.getState() });
+      }).catch(err => sendJson(res, 400, { ok: false, error: err.message }));
+      return true;
+    }
+    if (pathname === '/api/batch-probe/report' && req.method === 'POST') {
+      readJsonBody(req).then((p) => {
+        if (!activeBatchSession) return sendJson(res, 409, { ok: false, error: 'No active batch probe session' });
+        const sampleId = String(p.sampleId || p.id || '').trim();
+        if (!sampleId) return sendJson(res, 400, { ok: false, error: 'Missing sampleId' });
+        const vw = Number(p.videoWidth || 0), vh = Number(p.videoHeight || 0), rvfc = Number(p.rvfcFrameCount || 0), curT = Number(p.currentTimeSec || 0);
+        const rangeOk = p.rangeOk === true || Number(p.rangeStatus) === 206 || Number(p.rangeStatus) === 200;
+        const metaOk = p.metadataLoaded === true || Number(p.readyState) >= 1;
+        const rawV = String(p.verdict || '').trim().toUpperCase();
+        const passOk = rawV === 'PASS_VIDEO' && rangeOk && metaOk && vw > 0 && vh > 0 && (rvfc > 0 || curT > 0.2);
+        const finalVerdict = passOk ? 'PASS_VIDEO' : (rawV === 'TIMEOUT' ? 'TIMEOUT' : 'FAIL');
+        const sub = activeBatchSession.submitReport(sampleId, { verdict: finalVerdict, errorCode: p.errorCode || null, errorMessage: p.reason || null });
+        if (!sub.ok) return sendJson(res, 409, { ok: false, error: sub.error });
+        const info = sub.sampleInfo || {};
+        const resolved = info.filePath || (info.relPath && typeof resolveMediaPath === 'function' ? resolveMediaPath(info.relPath) : null);
+        const fpId = info.fingerprintId || (resolved ? getMediaFingerprint(resolved)?.fingerprintId : null);
+        const rec = recordHealthResult({
+          fingerprintId: fpId || sampleId, neutralId: sampleId, filePath: resolved || info.relPath || sampleId,
+          probeVerdict: finalVerdict, finalHealthState: passOk ? 'HEALTHY_DIRECT' : 'DEVICE_PROBE_FAILED',
+          deviceContext: {
+            videoWidth: vw, videoHeight: vh, ...(rvfc > 0 ? { rvfcFrameCount: rvfc } : (passOk ? {} : { rvfcFrameCount: 0 })),
+            currentTimeSec: curT, durationSec: Number(p.durationSec || 0), rangeStatus: p.rangeStatus ?? null,
+            errorCode: p.errorCode || null, reason: p.reason || null, userAgent: req.headers['user-agent'] || ''
+          }
+        }, activeBatchSession.registryBaseDir || PROTOTYPE_BASE_DIR);
+        if (fpId) {
+          if (passOk) probeCache.set(fpId, { canPlay: true, videoWidth: vw, videoHeight: vh, rvfcFrameCount: rvfc || 1, currentTimeSec: curT, source: 'batch_probe_report', probeTimestamp: rec.timestamp }, 'safari-ios');
+          else probeCache.delete(fpId, 'safari-ios');
+          admissionCache.delete(fpId);
+        }
+        return sendJson(res, 200, { ok: true, verdict: finalVerdict, passed: passOk, sampleId, ...activeBatchSession.getState() });
+      }).catch(err => sendJson(res, 400, { ok: false, error: err.message }));
+      return true;
+    }
+  }
+
   return false;
 }
 
@@ -385,6 +466,15 @@ export function notifyPlaybackChange(activeStreamCount, isActive) {
       playbackSseClients.delete(client);
     }
   }
+}
+
+export function isActiveBatchProbeTarget(targetPath) {
+  if (!activeBatchSession || !targetPath) return false;
+  const st = activeBatchSession.getState();
+  if (!st || st.status !== 'RUNNING' || !st.currentSample) return false;
+  const curPath = st.currentSample.filePath || st.currentSample.fullPath || '';
+  if (!curPath) return false;
+  return path.resolve(curPath).toLowerCase() === path.resolve(targetPath).toLowerCase();
 }
 
 export function getEngineInstance() {

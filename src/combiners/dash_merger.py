@@ -20,6 +20,10 @@ import logging
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 import time
+try:
+    from utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+except ImportError:
+    from src.utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
 
 class DashMerger:
     """DASH视频分段合并器"""
@@ -162,6 +166,12 @@ class DashMerger:
     
     def repair_audio_stream(self, input_file: Path, output_file: Path, duration: float) -> bool:
         """音频流修复（多策略尝试）"""
+        try:
+            pre_encode_check(input_file)
+        except MediaGateError as e:
+            self.logger.error(f"Pre-encode check failed: {e}")
+            return False
+
         strategies = [
             {
                 'name': 'basic_copy',
@@ -193,6 +203,7 @@ class DashMerger:
                     '-b:a', '128k',
                     '-af', 'aresample=async=1',
                     '-avoid_negative_ts', 'make_zero',
+                    '-movflags', '+faststart',
                     '-y', str(output_file)
                 ]
             },
@@ -203,6 +214,7 @@ class DashMerger:
                     '-c', 'copy',
                     '-t', str(duration),
                     '-avoid_negative_ts', 'make_zero',
+                    '-movflags', '+faststart',
                     '-y', str(output_file)
                 ]
             },
@@ -214,6 +226,7 @@ class DashMerger:
                     '-c:a', 'aac',
                     '-b:a', '128k',
                     '-avoid_negative_ts', 'make_zero',
+                    '-movflags', '+faststart',
                     '-y', str(output_file)
                 ]
             }
@@ -368,6 +381,7 @@ class DashMerger:
                     '-safe', '0',
                     '-i', str(concat_file),
                     '-c', 'copy',
+                    '-movflags', '+faststart',
                     '-y', str(output_file)
                 ]
                 
@@ -376,6 +390,7 @@ class DashMerger:
                     self.logger.error(f"Final merge failed: {result.stderr}")
                     return False
             
+            post_output_gate(output_file, require_hvc1=True, require_faststart=True)
             self.logger.info(f"Successfully merged to: {output_file}")
             return True
             

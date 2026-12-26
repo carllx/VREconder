@@ -53,5 +53,21 @@ The user-authorized, transactional process of upgrading physical container or st
 _Avoid_: Bulk batch destruction, Multi-variant sprawl
 
 **Compatibility Preflight**:
-The automated static and lightweight device-level verification gate executed before playback to ensure media satisfies client playback invariants.
+The automated static and lightweight device-level verification gate executed before playback to ensure media satisfies client playback invariants. See `docs/media-compatibility-kb.md`.
 _Avoid_: In-headset debugging, Runtime blind trial
+
+**Playback Admission Gate**:
+The runtime gate (`/api/playback-admission` and `/video`) combining `intake-preflight` static policy with `Device Probe Cache` (`media_health_registry.jsonl`) before streaming Source Media to the VR Web Player.
+_Avoid_: Unconditional static allow
+
+**Device Probe Cache**:
+Per-fingerprint (`sha256_16` of canonicalPath + size + mtime) runtime admission overrides hydrated from physical-device `PASS_VIDEO` results (`media_health_registry.jsonl`).
+_Avoid_: Path-only allowlist
+
+**Exact Certified Bucket**:
+A parameter-locked media envelope in `repair-rules.mjs` (`EXACT_CERTIFIED_BUCKETS` / `PROMOTED_PHYSICAL_REPAIR_BUCKETS`) backed by physical-device evidence and authorized for `Library Normalization`.
+_Avoid_: Broad codec-only rules
+
+**Exact-File Certification**:
+SHA-256 fingerprint-locked authorization (`exact-file-authorizer.mjs`) for individual verified files that fall outside general bucket rules.
+_Avoid_: Filename-based exemption

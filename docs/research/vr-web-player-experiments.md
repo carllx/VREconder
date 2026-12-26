@@ -26,7 +26,7 @@
 | :--- | :--- | :---: | :--- |
 | **EXP-001** | Existing VR Platform Survey | `DONE` | 调研业界成熟/开源 VR 播放器架构与分层 |
 | **EXP-002** | Large MP4 / HTTP Range | `PARTIAL` | 验证 8GB+ MP4 通过 HTTP 206 Range 在 iPhone 端到端播放可行性 |
-| **EXP-003** | iPhone Codec Compatibility | **`NEXT`** | 实测 iPhone 15 Pro Safari 网页端 AVC/HEVC/AV1 格式与参数限制矩阵 |
+| **EXP-003** | iPhone Codec Compatibility | **`PARTIAL`** | 实测 iPhone Safari 网页端 AVC/HEVC/AV1 格式与参数限制矩阵（见 [media-compatibility-kb.md](../media-compatibility-kb.md)） |
 | **EXP-004** | VR Projection Compatibility | `TODO` | 研究并原型验证 SBS/TB/VR180/Fisheye 等多种投影几何与 Shader 映射 |
 | **EXP-005** | Web Renderer / Framework Decision | `TODO` | 评估 Three.js vs raw WebGL/WebGL2 等渲染底座选型 (ADR) |
 | **EXP-006** | Codec × Projection Integration | `TODO` | 组合解码流与投影渲染，验证端到端高帧率渲染链路 |
@@ -72,20 +72,25 @@
 ---
 
 ### EXP-003: iPhone Codec Compatibility
-- **Status**: `NEXT`
-- **Question**: iPhone 15 Pro Safari 网页端对主流编码（AVC/H.264, HEVC/H.265, AV1）及不同容器/profile/bit-depth/resolution/fps 的实际支持与硬件解码限制是什么？
+- **Status**: `PARTIAL`
+- **SSOT Reference**: [docs/media-compatibility-kb.md](../media-compatibility-kb.md)
+- **Question**: iPhone Safari 网页端对主流编码（AVC/H.264, HEVC/H.265, AV1）及不同容器/profile/bit-depth/resolution/fps 的实际支持与硬件解码限制是什么？
 - **Scope / Non-goals**:
-  - Scope: 实测 iPhone 15 Pro Safari 网页端解码矩阵。
+  - Scope: 实测 iPhone (`iOS 18.7` Safari `604.1`) 网页端解码矩阵与容器约束。
   - Non-goals: 本实验不研究 VR projection 或 Three.js 渲染。
 - **Method**:
-  1. 生成/准备覆盖 AVC、HEVC (8bit/10bit)、AV1 在不同分辨率（4K/6K/8K）、帧率（30/60fps）及容器（MP4/fMP4/WebM）的测试视频源。
-  2. 使用 iPhone 15 Pro Safari 实机加载测试，记录硬件加速、首帧延迟、解码掉帧率与错误码。
-- **Evidence**: 待测试补充。
-- **Conclusion**: 待测试完成后输出客观兼容性矩阵。
+  1. 使用 `prototype/lan_secure_origin/` 批量设备探针（Batch-Probe + HTTP 206 Range）与常规播放器 Admission 在真机实测。
+  2. 记录硬件解码初始化（`videoWidth > 0 && videoHeight > 0 && rVFC >= 1`）、首帧延迟与错误码。
+- **Evidence** (iPhone `iOS 18.7` Safari `604.1`):
+  - `[VERIFIED]` 标准 8-bit `hvc1`（`Main`、`yuv420p`、`4096×2048` / `4320×2160`、AAC、`moov_first`）可正常硬解并达到 Level 1-3 播放体验（`READY_DIRECT`）。
+  - `[VERIFIED]` `hev1` 标签 HEVC 在 iOS Safari 触发 `MEDIA_ERR_SRC_NOT_SUPPORTED` (Code 4)；无损重封装为 `-c copy -tag:v hvc1 -movflags +faststart` 后在 8-bit `Main`（4/4 `PASS_VIDEO`）与 10-bit `Main 10`（`3024×1512`、`4096×2048`、`4320×2160`，4/4 `PASS_VIDEO`）均通过 Level 1 首帧解码。
+  - `[VERIFIED]` 含 `bin_data` 章节轨的 HEVC 资产直接播放会出现仅音频回退或 `25s PROBE_TIMEOUT`；`mdat_first` 布局会拖慢元数据探针导致超时。
+- **Conclusion**:
+  - `[VERIFIED]` HEVC 输出必须满足 `hvc1` + `moov_first` 且清理异常 `bin_data` 轨；Python 管线已通过 `src/utils/media_gate.py` 强制门禁。
+  - `[INFERRED]` 10-bit `Main 10` 已通过 Level 1 首帧解码，但批量自动转码/修复仍需 Level 2 长时播放稳定性验证后再放开。
 - **Unknowns**:
-  - `[UNKNOWN]` iPhone 15 Pro 移动 Safari 对 AV1 的硬件解码支持情况。
-  - `[UNKNOWN]` HEVC 10-bit 超高码率在移动 Web `<video>` 元素中的硬解上限与内存限制。
-- **Gate / Next**: 输出明确的《iPhone 15 Pro Web Codec 兼容性与限制矩阵》，指导转码策略。
+  - `[UNKNOWN]` 超高分辨率（`> 5400×2700`，如 `8K 7680×3840`）、Dolby Vision、HDR10+ HLG 及 10-bit `Main 10` 长时播放稳定性。
+- **Gate / Next**: 完整矩阵与门禁规则持续维护于 [docs/media-compatibility-kb.md](../media-compatibility-kb.md)；补充 `> 5400×2700` 与 Level 2 稳定性测试。
 
 ---
 

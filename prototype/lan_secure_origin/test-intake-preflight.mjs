@@ -404,12 +404,55 @@ async function runAllIntakeTests() {
 
   // Test 14: Destructive-boundary regression test
   console.log('\nTest 14: Destructive-boundary regression test');
-  // For newly certified Envelope B:
-  // 1. Intake evaluates it as NORMALIZATION_CANDIDATE_CERTIFIED
+  // 1. Unverified 10-bit HEVC (Envelope B) is recognized at intake, but repair matcher MUST return null
   check(resEnvB.classification === IntakeClassification.NORMALIZATION_CANDIDATE_CERTIFIED, 'Intake recognizes newly certified repair envelope');
-  // 2. Normalization execution matcher from repair-rules.mjs MUST return null (unwidened legacy tranche)
-  const legacyRepairRule = findRepairCandidate(factsEnvB, '.mp4');
-  check(legacyRepairRule === null, 'Existing destructive execution matcher does NOT automatically gain authorization for Envelope B');
+  const unverified10BitRule = findRepairCandidate(factsEnvB, '.mp4');
+  check(unverified10BitRule === null, 'Destructive execution matcher fails closed (null) for unverified 10-bit HEVC Envelope B');
+  // 2. NEEDS_BUCKET_CERTIFICATION (unverified 8-bit HEVC) MUST also return null from repair matcher
+  const needsCertRule = findRepairCandidate(factsCleanUnknown, '.mp4');
+  check(needsCertRule === null, 'Destructive execution matcher fails closed (null) for NEEDS_BUCKET_CERTIFICATION');
+  // 3. Verified 8-bit hev1 envelopes with physical-device REPAIR_EVIDENCE MUST match findRepairCandidate
+  const verified8BitCases = [
+    { id: 'NEW_ENVELOPE_C_4096x2048_60_1_MAIN_L153_MOOV_FIRST', facts: factsEllieNova },
+    {
+      id: 'HISTORIC_ENVELOPE_A_4320x2160_60000_1001_MAIN_L180',
+      facts: makeFacts({
+        video: makeVideoFacts({ level: 180, width: 4320, height: 2160, rFps: '60000/1001', avgFps: '60000/1001' })
+      })
+    },
+    {
+      id: 'PROBE8B_4320x2160_60_1_MAIN_L180_MOOV_FIRST',
+      facts: makeFacts({
+        video: makeVideoFacts({ level: 180, width: 4320, height: 2160, rFps: '60/1', avgFps: '60/1' }),
+        moovLocation: 'moov_first'
+      })
+    },
+    {
+      id: 'SLOT_B2_4320x2160_60_1_MAIN_L180_MDAT_FIRST',
+      facts: makeFacts({
+        video: makeVideoFacts({ level: 180, width: 4320, height: 2160, rFps: '60/1', avgFps: '60/1' }),
+        moovLocation: 'mdat_first'
+      })
+    },
+    {
+      id: 'NEW_ENVELOPE_A_4320x2160_2997_50_MAIN_L180_MOOV_FIRST',
+      facts: makeFacts({
+        video: makeVideoFacts({ level: 180, width: 4320, height: 2160, rFps: '2997/50', avgFps: '2997/50' }),
+        moovLocation: 'moov_first'
+      })
+    }
+  ];
+  for (const tc of verified8BitCases) {
+    const matched = findRepairCandidate(tc.facts, '.mp4');
+    check(
+      matched !== null &&
+      matched.ruleId === 'hevc-mp4-hev1-to-hvc1-streamcopy-v1' &&
+      matched.matchedBucket?.bucketId === tc.id,
+      `Verified 8-bit hev1 envelope ${tc.id} matches findRepairCandidate`
+    );
+  }
+  const wrongMoovEllie = makeFacts({ ...factsEllieNova, moovLocation: 'mdat_first' });
+  check(findRepairCandidate(wrongMoovEllie, '.mp4') === null, 'NEW_ENVELOPE_C fails closed when moovLocation mismatches (mdat_first)');
 
   // Test 15: CLI Operator Entry Point
   console.log('\nTest 15: CLI Operator Entry Point execution');

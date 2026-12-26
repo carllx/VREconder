@@ -90,18 +90,9 @@ let wakeLockRetryCount = 0;
 const MAX_WAKE_LOCK_RETRIES = 5;
 
 export async function requestWakeLock(reason = 'startup') {
-  if (!('wakeLock' in navigator)) {
-    remoteLog('WARN', 'WAKE_LOCK_UNSUPPORTED', { reason });
-    return false;
-  }
-  if (document.visibilityState !== 'visible') {
-    return false;
-  }
-  if (wakeLockSentinel && !wakeLockSentinel.released) {
-    return true;
-  }
-  if (isRequestingWakeLock) {
-    return false;
+  if (!('wakeLock' in navigator)) { remoteLog('WARN', 'WAKE_LOCK_UNSUPPORTED', { reason }); return false; }
+  if (document.visibilityState !== 'visible' || (wakeLockSentinel && !wakeLockSentinel.released) || isRequestingWakeLock) {
+    return Boolean(wakeLockSentinel && !wakeLockSentinel.released);
   }
 
   isRequestingWakeLock = true;
@@ -141,21 +132,16 @@ export async function requestWakeLock(reason = 'startup') {
   }
 }
 
-// Check Wake Lock support at bootstrap
-if ('wakeLock' in navigator) {
-  remoteLog('INFO', 'WAKE_LOCK_SUPPORTED', { supported: true });
-} else {
-  remoteLog('WARN', 'WAKE_LOCK_UNSUPPORTED', { supported: false });
-}
+if ('wakeLock' in navigator) remoteLog('INFO', 'WAKE_LOCK_SUPPORTED', { supported: true });
+else remoteLog('WARN', 'WAKE_LOCK_UNSUPPORTED', { supported: false });
 
 // Request on initial script execution
 requestWakeLock('initial_load');
 
 // Request on any user interaction (to satisfy iOS Safari user-gesture requirement if necessary)
 const onUserGestureForWakeLock = () => {
-  if (!wakeLockSentinel || wakeLockSentinel.released) {
-    requestWakeLock('user_gesture');
-  }
+  if (!wakeLockSentinel || wakeLockSentinel.released) requestWakeLock('user_gesture');
+  if (autoplayMutedFallback) attemptUnmuteAndPlay('gesture_recovery');
 };
 window.addEventListener('touchstart', onUserGestureForWakeLock, { passive: true });
 window.addEventListener('click', onUserGestureForWakeLock, { passive: true });
@@ -166,14 +152,8 @@ document.addEventListener('visibilitychange', async () => {
     wakeLockRetryCount = 0;
     await requestWakeLock('visibilitychange');
   } else {
-    if (wakeLockRetryTimer) {
-      clearTimeout(wakeLockRetryTimer);
-      wakeLockRetryTimer = null;
-    }
-    if (wakeLockSentinel) {
-      try { await wakeLockSentinel.release(); } catch (e) {}
-      wakeLockSentinel = null;
-    }
+    if (wakeLockRetryTimer) { clearTimeout(wakeLockRetryTimer); wakeLockRetryTimer = null; }
+    if (wakeLockSentinel) { try { await wakeLockSentinel.release(); } catch (e) {} wakeLockSentinel = null; }
   }
 });
 
@@ -187,10 +167,42 @@ const video = document.getElementById('sourceVideo');
 const btnEnterVR = document.getElementById('btnEnterVR');
 const btnVrReset = document.getElementById('btnVrReset');
 const btnVrExit = document.getElementById('btnVrExit');
+const btnToggleSound = document.getElementById('btnToggleSound');
+const btnStageSound = document.getElementById('btnStageSound');
+let autoplayMutedFallback = false;
+
+const updateSoundButtons = () => {
+  const label = (video && !video.muted) ? '🔊 Sound ON' : '🔇 Muted (Tap for Sound)';
+  if (btnToggleSound) btnToggleSound.textContent = label;
+  if (btnStageSound) btnStageSound.textContent = label;
+};
+
+const logAudioState = (event, extra = {}) => remoteLog('INFO', 'AUDIO_STATE', {
+  event, muted: Boolean(video?.muted), defaultMuted: Boolean(video?.defaultMuted),
+  volume: video ? video.volume : null, audioTrackCount: video?.audioTracks?.length ?? null,
+  autoplayMutedFallback, ...extra
+});
+
+function attemptUnmuteAndPlay(reason = 'user_gesture') {
+  if (!video) return;
+  initAudioContext();
+  video.defaultMuted = false; video.muted = false; video.volume = 1.0;
+  autoplayMutedFallback = false;
+  updateSoundButtons();
+  video.play().then(() => { logAudioState('play_unmuted_ok', { reason }); updateSoundButtons(); }).catch((err) => {
+    const playError = err ? `${err.name || 'Error'}: ${err.message || err}` : 'play_rejected';
+    autoplayMutedFallback = true; video.muted = true; updateSoundButtons();
+    logAudioState('play_rejected_muted_fallback', { reason, playError });
+    video.play().catch(e2 => logAudioState('muted_fallback_play_error', { reason, playError, mutedPlayError: e2?.message || String(e2) }));
+  });
+}
 
 if (video) {
-  video.addEventListener('playing', () => clearErrorBanner('video_playing'));
+  video.addEventListener('playing', () => { clearErrorBanner('video_playing'); logAudioState('playing'); updateSoundButtons(); });
+  video.addEventListener('loadedmetadata', () => { logAudioState('loadedmetadata'); updateSoundButtons(); });
+  video.addEventListener('volumechange', updateSoundButtons);
 }
+updateSoundButtons();
 
 // Instantiate Subsystems
 const vrRenderer = new VRRenderer(glCanvas);
@@ -355,13 +367,9 @@ async function localArmAndEnterVR() {
     state.isArmed = true;
     updateScreenOrientation();
     requestWakeLock('arm_and_enter_vr');
-    initAudioContext();
-    video.muted = false;
-    video.play().catch(() => {
-      video.muted = true;
-      video.play().catch(e2 => console.log('Muted play error:', e2));
-    });
+    attemptUnmuteAndPlay('local_arm_and_enter_vr');
     enterVRMode();
+    controllerProbe.focusTrap();
   };
 
   // Genuinely request motion permission on local iPhone user gesture and await resolution
@@ -420,14 +428,18 @@ function exitVRMode() {
 // Event Listeners
 if (btnEnterVR) {
   btnEnterVR.addEventListener('click', localArmAndEnterVR);
-  btnEnterVR.addEventListener('touchend', (e) => {
-    e.preventDefault();
-    localArmAndEnterVR();
-  });
+  btnEnterVR.addEventListener('touchend', (e) => { e.preventDefault(); localArmAndEnterVR(); });
 }
-
 if (btnVrReset) btnVrReset.addEventListener('click', (e) => { e.stopPropagation(); commandModel.recenter(); });
 if (btnVrExit) btnVrExit.addEventListener('click', (e) => { e.stopPropagation(); exitVRMode(); });
+const onToggleSoundClick = (e) => {
+  e.stopPropagation();
+  if (!video) return;
+  if (video.muted || autoplayMutedFallback) { attemptUnmuteAndPlay('toggle_sound_button'); showFeedbackToast('🔊 Sound ON'); }
+  else { video.muted = true; autoplayMutedFallback = false; updateSoundButtons(); logAudioState('user_muted', { reason: 'toggle_sound_button' }); showFeedbackToast('🔇 Muted'); }
+};
+if (btnToggleSound) btnToggleSound.addEventListener('click', onToggleSoundClick);
+if (btnStageSound) btnStageSound.addEventListener('click', onToggleSoundClick);
 
 // ==========================================
 // Main Render Loop
@@ -459,19 +471,12 @@ function renderLoop(now) {
   const height = Math.max(240, Math.floor(window.innerHeight * dpr * scale));
 
   if (glCanvas.width !== width || glCanvas.height !== height) {
-    glCanvas.width = width;
-    glCanvas.height = height;
-    uiCanvas.width = width;
-    uiCanvas.height = height;
+    glCanvas.width = width; glCanvas.height = height; uiCanvas.width = width; uiCanvas.height = height;
   }
 
   // Poll Gamepad states
   controllerProbe.pollGamepads();
-
-  // Upload video frame if dirty
-  if (mediaController.shouldUploadTexture()) {
-    vrRenderer.updateVideoTexture(video);
-  }
+  if (mediaController.shouldUploadTexture()) vrRenderer.updateVideoTexture(video);
 
   const isVR = state.inVR || calibrationUI.currentMode === 'vr';
   const effectiveViewerProfile = getEffectiveViewerProfile(calibrationUI.activeViewerProfile);

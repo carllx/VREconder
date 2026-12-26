@@ -64,6 +64,92 @@ export const EXACT_CERTIFIED_BUCKETS = [
   }
 ];
 
+/**
+ * Additional physical-device verified 8-bit HEVC repair buckets promoted from
+ * compatibility-certifications.mjs (each proven by real iPhone Safari device testing).
+ */
+export const PROMOTED_PHYSICAL_REPAIR_BUCKETS = [
+  {
+    bucketId: 'HISTORIC_ENVELOPE_A_4320x2160_60000_1001_MAIN_L180',
+    name: '4320x2160 Main L180 8-bit ~59.94fps',
+    codec: 'hevc',
+    codecTag: 'hev1',
+    ext: '.mp4',
+    profile: 'Main',
+    level: 180,
+    bitDepth: 8,
+    width: 4320,
+    height: 2160,
+    rFps: '60000/1001',
+    avgFps: '60000/1001',
+    provenBy: 'Historical physical matrix Envelope A'
+  },
+  {
+    bucketId: 'PROBE8B_4320x2160_60_1_MAIN_L180_MOOV_FIRST',
+    name: '4320x2160 Main L180 8-bit 60fps moov_first',
+    codec: 'hevc',
+    codecTag: 'hev1',
+    ext: '.mp4',
+    profile: 'Main',
+    level: 180,
+    bitDepth: 8,
+    width: 4320,
+    height: 2160,
+    rFps: '60/1',
+    avgFps: '60/1',
+    moovLocation: 'moov_first',
+    provenBy: 'Probe-8B physical matrix (MEDIA-0056 / MEDIA-0057)'
+  },
+  {
+    bucketId: 'SLOT_B2_4320x2160_60_1_MAIN_L180_MDAT_FIRST',
+    name: '4320x2160 Main L180 8-bit 60fps mdat_first',
+    codec: 'hevc',
+    codecTag: 'hev1',
+    ext: '.mp4',
+    profile: 'Main',
+    level: 180,
+    bitDepth: 8,
+    width: 4320,
+    height: 2160,
+    rFps: '60/1',
+    avgFps: '60/1',
+    moovLocation: 'mdat_first',
+    provenBy: 'Slot B2 physical matrix (KAVR233 dual-rep)'
+  },
+  {
+    bucketId: 'NEW_ENVELOPE_A_4320x2160_2997_50_MAIN_L180_MOOV_FIRST',
+    name: '4320x2160 Main L180 8-bit ~59.94fps moov_first',
+    codec: 'hevc',
+    codecTag: 'hev1',
+    ext: '.mp4',
+    profile: 'Main',
+    level: 180,
+    bitDepth: 8,
+    width: 4320,
+    height: 2160,
+    rFps: '2997/50',
+    avgFps: '2997/50',
+    moovLocation: 'moov_first',
+    provenBy: 'Accepted 6-representative matrix Envelope A (Mihara / Misaki)'
+  },
+  {
+    bucketId: 'NEW_ENVELOPE_C_4096x2048_60_1_MAIN_L153_MOOV_FIRST',
+    name: '4096x2048 Main L153 8-bit 60fps moov_first',
+    codec: 'hevc',
+    codecTag: 'hev1',
+    ext: '.mp4',
+    profile: 'Main',
+    level: 153,
+    bitDepth: 8,
+    width: 4096,
+    height: 2048,
+    rFps: '60/1',
+    avgFps: '60/1',
+    moovLocation: 'moov_first',
+    provenBy: 'Accepted 6-representative matrix Envelope C (Ellie Nova dual-rep) + iPhone PASS_VIDEO'
+  }
+];
+
 export const CERTIFIED_REPAIR_RULES = [
   {
     ruleId: 'hevc-mp4-hev1-to-hvc1-streamcopy-v1',
@@ -77,7 +163,12 @@ export const CERTIFIED_REPAIR_RULES = [
       sampleEntryTags: ['hev1'],
       colorDepth: [8],
       profile: ['Main'],
-      certifiedBuckets: ['BUCKET_A1_4K_59FPS_SIVR033', 'BUCKET_A2_4K_60FPS_WAKUI', 'BUCKET_B_8K_60FPS_KAMIKI']
+      certifiedBuckets: [
+        'BUCKET_A1_4K_59FPS_SIVR033',
+        'BUCKET_A2_4K_60FPS_WAKUI',
+        'BUCKET_B_8K_60FPS_KAMIKI',
+        ...PROMOTED_PHYSICAL_REPAIR_BUCKETS.map(b => b.bucketId)
+      ]
     },
     operation: {
       type: 'stream-copy',
@@ -174,14 +265,15 @@ export function matchExactCertifiedBucket(facts, ext) {
   if (v.bitDepth !== 8) return null; // Unknown or non-8 bit depth fails match
   if (v.profile !== 'Main') return null;
 
-  for (const b of EXACT_CERTIFIED_BUCKETS) {
+  for (const b of [...EXACT_CERTIFIED_BUCKETS, ...PROMOTED_PHYSICAL_REPAIR_BUCKETS]) {
     if (
       v.width === b.width &&
       v.height === b.height &&
       v.level === b.level &&
       v.profile === b.profile &&
       v.rFps === b.rFps &&
-      v.avgFps === b.avgFps
+      v.avgFps === b.avgFps &&
+      (!b.moovLocation || facts.moovLocation === b.moovLocation)
     ) {
       return b;
     }
@@ -320,7 +412,7 @@ export function matchNormalizedCertifiedBucket(facts, ext) {
   if (v.bitDepth !== 8) return null;
   if (v.profile !== 'Main') return null;
 
-  for (const b of EXACT_CERTIFIED_BUCKETS) {
+  for (const b of [...EXACT_CERTIFIED_BUCKETS, ...PROMOTED_PHYSICAL_REPAIR_BUCKETS]) {
     if (
       v.width === b.width &&
       v.height === b.height &&

@@ -1,0 +1,19 @@
+---
+name: media-compatibility-gate
+description: Mandatory pre-encode, remux, and Safari VR playback compatibility checklist for VREconder. Use whenever touching HEVC, AV1, FFmpeg, lossless cut/concat, batch conversion, NormalizationEngine, or playback admission.
+---
+
+# Media Compatibility Gate Skill
+
+When working on any video processing, FFmpeg command, transcoding, stream-copy remuxing, splitting/merging, or Safari VR playback task in VREconder:
+
+1. **Read the SSOT first**: Open `docs/media-compatibility-kb.md` and `docs/adr/0001-transactional-media-normalization.md`.
+2. **Enforce Safari iOS HEVC invariants**:
+   - HEVC MP4s MUST use `-tag:v hvc1` (never `hev1`, which fails with `MEDIA_ERR_SRC_NOT_SUPPORTED` Code 4) and `-movflags +faststart` (`moov_first`).
+   - Never assume `canplay` or `readyState >= 1` means video playback works: legacy `bin_data`/`text` chapter tracks cause `videoWidth=0` audio-only fallback. Require `videoWidth > 0 && videoHeight > 0 && (rVFC >= 1 || currentTime > 0.2)`.
+3. **Respect single rule source & fail-closed safety**:
+   - Admission classification lives in `prototype/lan_secure_origin/src/preflight/compatibility-certifications.mjs` and `intake-preflight.mjs`.
+   - Destructive in-place repair authorization lives in `prototype/lan_secure_origin/src/normalization/repair-rules.mjs` (`findRepairCandidate`). Never promote unverified buckets (e.g. unapproved 10-bit `Main 10` or `NEEDS_BUCKET_CERTIFICATION`) into `repair-rules.mjs` without device proof and explicit authorization.
+   - Never name user-facing output files with `_HVC1.mp4`, `_HVC1_TEST`, or `_faststart` (they trigger `EXPERIMENT_DERIVATIVE` exclusion).
+4. **Distinguish verification levels**: Never equate Level 1 first-frame decode (`PASS_VIDEO`) with Level 2 sustained playback or Level 3 full VR headset experience.
+5. **Pre-encode & Post-output gates**: Always run `ffprobe` pre-checks and post-output verification (`verifyNormalizedOutput` in `verifier.mjs` for Node, or `ffprobe` tag/moov/stream checks for Python/PS1/Bash). Do not overwrite or delete Source Media outside `NormalizationEngine`'s transactional journaled flow.

@@ -16,86 +16,28 @@ import json
 import subprocess
 import logging
 import time
-import threading
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
-from dataclasses import dataclass
-from enum import Enum
+from typing import Dict, List, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import psutil
-import GPUtil
-from utils.progress_monitor import ProgressLogger, monitor_progress
+from utils.progress_monitor import ProgressLogger
 from .base_encoder import BaseEncoder
+from .advanced_hevc_support import (
+    QualityLevel,
+    HardwareAcceleration,
+    VideoInfo,
+    EncodingParameters,
+    PerformanceMetrics,
+    parse_frame_rate,
+    probe_video_info_mediainfo,
+    probe_video_info_ffmpeg,
+    PerformanceMonitor,
+)
 from utils.resolve_path import resolve_path
-from utils.ffmpeg_detector import detect_ffmpeg_path, detect_ffprobe_path
-
-
-class QualityLevel(Enum):
-    """Quality levels for encoding."""
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
-    ULTRA = "ultra"
-
-
-class HardwareAcceleration(Enum):
-    """Hardware acceleration types."""
-    CUDA = "cuda"
-    QSV = "qsv"
-    AMF = "amf"
-    NONE = "none"
-
-
-@dataclass
-class VideoInfo:
-    """Video information."""
-    codec: str
-    width: int
-    height: int
-    frame_rate: float
-    video_bitrate: int
-    audio_codec: str
-    audio_bitrate: int
-    color_space: str = "bt709"
-    duration: float = 0.0
-    file_size: int = 0
-
-
-@dataclass
-class EncodingParameters:
-    """Encoding parameters."""
-    preset: str
-    tune: str
-    rc: str
-    cq: int
-    qmin: int
-    qmax: int
-    profile: str
-    pix_fmt: str
-    bframes: int
-    rc_lookahead: int
-    spatial_aq: int
-    temporal_aq: int
-    aq_strength: int
-    multipass: int
-    flags: str
-    g: int
-    level: str
-    movflags: str
-    metadata: str
-    scale: Optional[str] = None
-
-
-@dataclass
-class PerformanceMetrics:
-    """Performance monitoring metrics."""
-    timestamp: float
-    cpu_percent: float
-    memory_percent: float
-    gpu_utilization: Optional[float] = None
-    gpu_memory_used: Optional[int] = None
-    gpu_memory_total: Optional[int] = None
-    gpu_temperature: Optional[float] = None
+from utils.ffmpeg_detector import detect_ffmpeg_path
+try:
+    from utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+except ImportError:
+    from src.utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
 
 
 class AdvancedHEVCEncoder(BaseEncoder):
@@ -108,7 +50,8 @@ class AdvancedHEVCEncoder(BaseEncoder):
         self.ffmpeg_path = self._get_ffmpeg_path()
         self.mediainfo_path = self._get_mediainfo_path()
         self.max_workers = config.get('processing', {}).get('max_workers', 2)
-        self.performance_log = []
+        self._monitor = PerformanceMonitor(self.logger)
+        self.performance_log = self._monitor.metrics_log
         self.monitoring_active = False
         
     def _get_ffmpeg_path(self) -> str:
@@ -243,96 +186,15 @@ class AdvancedHEVCEncoder(BaseEncoder):
     
     def _get_video_info_mediainfo(self, file_path: Path) -> VideoInfo:
         """Get video info using MediaInfo."""
-        # Video info
-        cmd = [
-            self.mediainfo_path,
-            '--Output=Video;%Format%,%Width%,%Height%,%FrameRate%,%BitRate%,%ColorSpace%',
-            str(file_path)
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        video_parts = result.stdout.strip().split(',')
-        
-        # Audio info
-        cmd = [
-            self.mediainfo_path,
-            '--Output=Audio;%Format%,%BitRate%',
-            str(file_path)
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        audio_parts = result.stdout.strip().split(',')
-        
-        # Duration
-        cmd = [
-            self.mediainfo_path,
-            '--Output=General;%Duration%',
-            str(file_path)
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        duration = float(result.stdout.strip() or 0) / 1000  # Convert to seconds
-        
-        return VideoInfo(
-            codec=video_parts[0],
-            width=int(video_parts[1]),
-            height=int(video_parts[2]),
-            frame_rate=float(video_parts[3]),
-            video_bitrate=int(video_parts[4] or 0),
-            audio_codec=audio_parts[0],
-            audio_bitrate=int(audio_parts[1] or 0),
-            color_space=video_parts[5] if len(video_parts) > 5 else "bt709",
-            duration=duration,
-            file_size=file_path.stat().st_size
-        )
-    
+        return probe_video_info_mediainfo(self.mediainfo_path, file_path)
+
     def _get_video_info_ffmpeg(self, file_path: Path) -> VideoInfo:
         """Get video info using FFmpeg."""
-        cmd = [
-            self.ffmpeg_path,
-            '-v', 'quiet',
-            '-print_format', 'json',
-            '-show_format',
-            '-show_streams',
-            str(file_path)
-        ]
-        
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        data = json.loads(result.stdout)
-        
-        # Find video stream
-        video_stream = None
-        audio_stream = None
-        
-        for stream in data.get('streams', []):
-            if stream.get('codec_type') == 'video':
-                video_stream = stream
-            elif stream.get('codec_type') == 'audio':
-                audio_stream = stream
-        
-        if not video_stream:
-            raise ValueError("No video stream found")
-        
-        return VideoInfo(
-            codec=video_stream.get('codec_name', 'unknown'),
-            width=int(video_stream.get('width', 0)),
-            height=int(video_stream.get('height', 0)),
-            frame_rate=self._parse_frame_rate(video_stream.get('r_frame_rate', '0/1')),
-            video_bitrate=int(data.get('format', {}).get('bit_rate', 0)),
-            audio_codec=audio_stream.get('codec_name', 'unknown') if audio_stream else 'unknown',
-            audio_bitrate=int(audio_stream.get('bit_rate', 0)) if audio_stream else 0,
-            color_space=video_stream.get('color_space', 'bt709'),
-            duration=float(data.get('format', {}).get('duration', 0)),
-            file_size=file_path.stat().st_size
-        )
-    
+        return probe_video_info_ffmpeg(self.ffmpeg_path, file_path)
+
     def _parse_frame_rate(self, frame_rate_str: str) -> float:
         """Parse frame rate string to float."""
-        try:
-            if '/' in frame_rate_str:
-                num, den = map(int, frame_rate_str.split('/'))
-                return num / den if den != 0 else 0
-            else:
-                return float(frame_rate_str)
-        except:
-            return 0
+        return parse_frame_rate(frame_rate_str)
     
     def get_encoding_parameters(self, video_info: VideoInfo, 
                               quality_level: QualityLevel,
@@ -437,78 +299,13 @@ class AdvancedHEVCEncoder(BaseEncoder):
     def start_performance_monitoring(self, log_file: Optional[Path] = None):
         """Start performance monitoring."""
         self.monitoring_active = True
-        self.performance_log = []
-        
-        def monitor():
-            while self.monitoring_active:
-                try:
-                    # CPU and memory
-                    cpu_percent = psutil.cpu_percent(interval=1)
-                    memory_percent = psutil.virtual_memory().percent
-                    
-                    # GPU info
-                    gpu_utilization = None
-                    gpu_memory_used = None
-                    gpu_memory_total = None
-                    gpu_temperature = None
-                    
-                    try:
-                        gpus = GPUtil.getGPUs()
-                        if gpus:
-                            gpu = gpus[0]  # Use first GPU
-                            gpu_utilization = gpu.load * 100
-                            gpu_memory_used = gpu.memoryUsed
-                            gpu_memory_total = gpu.memoryTotal
-                            gpu_temperature = gpu.temperature
-                    except:
-                        pass
-                    
-                    metrics = PerformanceMetrics(
-                        timestamp=time.time(),
-                        cpu_percent=cpu_percent,
-                        memory_percent=memory_percent,
-                        gpu_utilization=gpu_utilization,
-                        gpu_memory_used=gpu_memory_used,
-                        gpu_memory_total=gpu_memory_total,
-                        gpu_temperature=gpu_temperature
-                    )
-                    
-                    self.performance_log.append(metrics)
-                    
-                    # Log to file if specified
-                    if log_file:
-                        log_message = (
-                            f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
-                            f"CPU: {cpu_percent:.1f}%, "
-                            f"Memory: {memory_percent:.1f}%"
-                        )
-                        
-                        if gpu_utilization is not None:
-                            log_message += (
-                                f", GPU: {gpu_utilization:.1f}%, "
-                                f"GPU Mem: {gpu_memory_used}MB/{gpu_memory_total}MB, "
-                                f"Temp: {gpu_temperature:.1f}°C"
-                            )
-                        
-                        with open(log_file, 'a', encoding='utf-8') as f:
-                            f.write(log_message + '\n')
-                    
-                    time.sleep(5)
-                    
-                except Exception as e:
-                    self.logger.error(f"Performance monitoring error: {e}")
-                    time.sleep(5)
-        
-        # Start monitoring thread
-        monitor_thread = threading.Thread(target=monitor, daemon=True)
-        monitor_thread.start()
-        
-        self.logger.info("性能监控已启动")
-    
+        self._monitor.start(log_file=log_file)
+        self.performance_log = self._monitor.metrics_log
+
     def stop_performance_monitoring(self):
         """Stop performance monitoring."""
         self.monitoring_active = False
-        self.logger.info("性能监控已停止")
+        self._monitor.stop()
     
     def encode_video(self, input_path: Path, output_path: Path,
                     quality_level: QualityLevel = QualityLevel.HIGH,
@@ -530,6 +327,7 @@ class AdvancedHEVCEncoder(BaseEncoder):
         """
         try:
             self.logger.info(f"开始编码: {input_path.name}")
+            pre_encode_check(input_path)
             
             # Get video info
             video_info = self.get_video_info(input_path)
@@ -583,6 +381,7 @@ class AdvancedHEVCEncoder(BaseEncoder):
             
             # Output parameters
             cmd.extend([
+                '-tag:v', 'hvc1',
                 '-movflags', encoding_params.movflags,
                 '-metadata', encoding_params.metadata,
                 '-stats',
@@ -602,6 +401,7 @@ class AdvancedHEVCEncoder(BaseEncoder):
             
             # Verify output
             if output_path.exists() and output_path.stat().st_size > 0:
+                post_output_gate(output_path, require_hvc1=True, require_faststart=True)
                 self.logger.info(f"✅ 编码完成: {output_path.name}")
                 self.logger.info(f"   用时: {end_time - start_time:.2f}秒")
                 self.logger.info(f"   输出大小: {output_path.stat().st_size / (1024*1024):.2f} MB")

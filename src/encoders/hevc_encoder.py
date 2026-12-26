@@ -20,6 +20,10 @@ from utils.progress_monitor import ProgressLogger
 from .base_encoder import BaseEncoder
 from utils.resolve_path import resolve_path
 from utils.ffmpeg_detector import detect_ffmpeg_path
+try:
+    from utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+except ImportError:
+    from src.utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
 
 
 class EncoderType(Enum):
@@ -207,6 +211,12 @@ class HEVCEncoder(BaseEncoder):
         
         if not input_file.exists():
             raise FileNotFoundError(f"Input file not found: {input_file}")
+
+        try:
+            pre_encode_check(input_file)
+        except MediaGateError as e:
+            self.logger.error(f"[ERROR] Pre-encode check failed: {e}")
+            return False
         
         
         # Auto-calculate CRF if not specified
@@ -233,6 +243,11 @@ class HEVCEncoder(BaseEncoder):
             
             # Verify output
             if output_file.exists() and output_file.stat().st_size > 0:
+                try:
+                    post_output_gate(output_file, require_hvc1=True, require_faststart=True)
+                except MediaGateError as e:
+                    self.logger.error(f"[ERROR] Post-output gate failed: {e}")
+                    return False
                 self.logger.info(f"[SUCCESS] Encoding completed: {output_file}")
                 self.logger.info(f"   Duration: {end_time - start_time:.2f}s")
                 self.logger.info(f"   Output size: {output_file.stat().st_size / (1024*1024):.2f} MB")
@@ -290,6 +305,7 @@ class HEVCEncoder(BaseEncoder):
 
         cmd.extend([
             '-crf', str(crf),
+            '-tag:v', 'hvc1',
             '-c:a', 'aac',
             '-b:a', '128k',
             '-movflags', '+faststart',

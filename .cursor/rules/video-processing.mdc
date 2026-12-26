@@ -27,7 +27,13 @@
 ### Quality Assurance
 - Compare file sizes: target 30-70% of original
 - Log processing metrics (time, compression ratio, errors)
-- Validate output files with FFprobe before cleanup
+- Validate output files with FFprobe (`src/utils/media_gate.py`: `pre_encode_check` + `post_output_gate`) before cleanup
+- Consult [docs/media-compatibility-kb.md](mdc:docs/media-compatibility-kb.md) before modifying encoding, remuxing, or merge commands
+
+### Safari iOS & Output Gate Standards
+- **HEVC Sample-Entry Tag**: Always pass `-tag:v hvc1` for HEVC `.mp4` outputs (`hev1` causes `MEDIA_ERR_SRC_NOT_SUPPORTED` in iOS Safari).
+- **FastStart Container Layout**: Always pass `-movflags +faststart` on final encode, remux, and concat outputs (`moov` atom before `mdat`).
+- **Chapter / `bin_data` Streams**: Avoid blind `-map 0` on chaptered assets containing `bin_data` tracks; `post_output_gate` fails closed on unexpected `bin_data` streams, missing video, `hev1` tags, or `mdat_first` layouts.
 
 ## FFmpeg Parameter Standards
 
@@ -39,6 +45,7 @@ ffmpeg -i input.mp4 \
     -crf 28 \
     -profile:v main10 \
     -pix_fmt yuv420p10le \
+    -tag:v hvc1 \
     -c:a aac -b:a 128k \
     -movflags +faststart \
     output.mp4
@@ -51,7 +58,9 @@ ffmpeg -i input.mp4 \
     -preset slow \
     -rc vbr -cq 28 \
     -profile:v main10 \
+    -tag:v hvc1 \
     -c:a aac -b:a 128k \
+    -movflags +faststart \
     output.mp4
 ```
 

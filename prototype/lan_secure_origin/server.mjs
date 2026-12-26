@@ -13,7 +13,7 @@ import {
   getCachedVideos
 } from './src/server/cert-helper.mjs';
 import { streamVideo, getRecentRangeLifecycles, onActiveStreamCountChange } from './src/media/video-streamer.mjs';
-import { handlePreflightRoutes, getEngineInstance, notifyPlaybackChange, checkPlaybackAdmission } from './src/server/preflight-router.mjs';
+import { handlePreflightRoutes, getEngineInstance, notifyPlaybackChange, checkPlaybackAdmission, isActiveBatchProbeTarget } from './src/server/preflight-router.mjs';
 import { handleProfileRoutes } from './src/server/profile-router.mjs';
 import { recordIncident } from './src/telemetry/incident-store.mjs';
 import { handleMediaHealthRoutes } from './src/health/media-health-router.mjs';
@@ -435,6 +435,10 @@ export async function createVreconderServer(options = {}) {
       }
 
       if (targetPath && fs.existsSync(targetPath)) {
+        if (pilot.pilotEnabled && urlObj.searchParams.get('batchProbe') === '1' && isActiveBatchProbeTarget(targetPath)) {
+          streamVideo(req, res, targetPath);
+          return;
+        }
         checkPlaybackAdmission(targetPath).then(admission => {
           if (!admission.allowed) {
             if (!quiet) console.warn(`[Admission Gate] Denied direct stream request for incompatible media: ${targetPath} (${admission.classification}: ${admission.reason})`);

@@ -46,19 +46,21 @@
   <!-- 2D Stereo Reticle / Diagnostic Grid Overlay (Unobstructed in Stage A) -->
   <canvas id="uiCanvas"></canvas>
 
-  <video id="sourceVideo" playsinline preload="auto" crossorigin="anonymous" muted loop></video>
+  <video id="sourceVideo" playsinline preload="auto" crossorigin="anonymous" loop></video>
 
   <!-- Minimal Floating Banner in Stage A (Non-obstructive) -->
   <div id="stageBanner">
     <button id="btnEnterVR" class="arm-btn">
       <span>🛡️ 授权传感器并进入 VR (Arm & Enter VR)</span>
     </button>
+    <button id="btnStageSound" class="arm-btn" style="background:#334155; padding:6px 12px; font-size:0.78rem;">🔊 Sound ON</button>
     <div id="stageStatusText">Stage A: Flat Diagnostic (Unobstructed) | Controlled via PC</div>
   </div>
 
   <!-- In-VR Floating Emergency Bar -->
   <div id="vrFloatingBar" class="fade-out">
     <button class="vr-btn vr-btn-reset" id="btnVrReset">🎯 Recenter</button>
+    <button class="vr-btn" id="btnToggleSound">🔊 Sound ON</button>
     <button class="vr-btn vr-btn-exit" id="btnVrExit">⚙ Exit VR</button>
   </div>
 

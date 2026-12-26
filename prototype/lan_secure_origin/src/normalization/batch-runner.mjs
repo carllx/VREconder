@@ -296,6 +296,8 @@ export class BatchNormalizationRunner {
     this.verifyAuthorizationManifest = options.verifyAuthorizationManifest ?? false;
     this.manifestPath = options.manifestPath || null;
     this.inventoryPath = options.inventoryPath || null;
+    this.keepBackup = options.keepBackup ?? false;
+    this.backupDir = options.backupDir || null;
 
     // Scope lock: In destructive mode, forbid custom inventory override
     if (this.executionEnabled && options.inventoryPath && path.basename(options.inventoryPath) !== CANONICAL_ACCEPTED_INVENTORY) {
@@ -309,7 +311,9 @@ export class BatchNormalizationRunner {
       journal: this.journal,
       executionEnabled: this.executionEnabled,
       allowedRoots: this.allowedRoots,
-      fileOps: this.fileOps
+      fileOps: this.fileOps,
+      keepBackup: this.keepBackup,
+      backupDir: this.backupDir
     });
 
     this.status = BatchStatus.IDLE;

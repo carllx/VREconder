@@ -408,8 +408,58 @@
     }
 
     // Auto-start on load
-    window.addEventListener('DOMContentLoaded', () => {
-      setTimeout(runAllTests, 1000);
+    window.addEventListener('DOMContentLoaded', async () => {
+      const mode = new URLSearchParams(window.location.search).get('mode');
+      if (mode !== 'batch') {
+        setTimeout(runAllTests, 1000);
+        return;
+      }
+
+      const verdictBody = document.getElementById('verdictBody');
+      verdictBody.innerHTML = '';
+      bannerText.textContent = 'Batch Probe 模式已就绪，等待任务...';
+      bannerProgress.textContent = '0/0';
+      const batchRows = new Map();
+
+      const { startBatchProbeClient } = await import('/src/controls/batch-probe-client.js');
+      startBatchProbeClient({
+        videoEl: video,
+        onTrace: addTrace,
+        onStateChange: (state, progress) => {
+          const total = state.totalSamples || 0;
+          const done = state.completedSamples || 0;
+          bannerProgress.textContent = `${done}/${total}`;
+          if (state.status === 'PAUSED') {
+            bannerText.textContent = `⏸ 已暂停 (${done}/${total})`;
+            statusBanner.className = 'status-banner status-running';
+          } else if (state.status === 'COMPLETED') {
+            bannerText.textContent = `✅ Batch Probe 完成 (${done}/${total})`;
+            statusBanner.className = 'status-banner status-done';
+          } else if (state.status === 'RUNNING' && state.currentSample) {
+            lblCurrentItem.textContent = state.currentSample.relPath || state.currentSample.sampleId;
+            bannerText.textContent = `正在探测 (${done + 1}/${total}): ${lblCurrentItem.textContent}`;
+            statusBanner.className = 'status-banner status-running';
+          } else {
+            bannerText.textContent = `等待 Batch Probe 任务 (${state.status || 'IDLE'})...`;
+          }
+          if (progress) {
+            lblDimensions.textContent = `${progress.videoWidth} × ${progress.videoHeight}`;
+            lblState.textContent = stateNames[progress.readyState] || String(progress.readyState);
+            lblNetState.textContent = String(progress.networkState || 0);
+          }
+        },
+        onSampleResult: (sample, result, repJson) => {
+          const sid = sample.sampleId || sample.id;
+          let tr = batchRows.get(sid);
+          if (!tr) {
+            tr = document.createElement('tr');
+            verdictBody.appendChild(tr);
+            batchRows.set(sid, tr);
+          }
+          const badgeCls = repJson.passed ? 'badge-ok' : 'badge-err';
+          tr.innerHTML = `<td><b>${sid}</b></td><td>${result.videoWidth}×${result.videoHeight} (rVFC:${result.rvfcFrameCount})</td><td>t=${result.currentTimeSec}s / HTTP ${result.rangeStatus}</td><td><span class="badge ${badgeCls}">${repJson.verdict || result.verdict}</span></td>`;
+        }
+      });
     });
   </script>
 </body>

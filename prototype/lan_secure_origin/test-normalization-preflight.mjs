@@ -69,16 +69,12 @@ async function runAllTests() {
   }, '.mp4');
   assert(ruleBucketA2 !== null && ruleBucketA2.matchedBucket.bucketId === 'BUCKET_A2_4K_60FPS_WAKUI', 'Matches Bucket A2 (4K 60.00fps Wakui Mito)');
 
-  // Test 3: Untested Envelopes Strict Gating
+  // Test 3: Untested Envelopes Strict Gating (aligned with unified evaluateMediaFacts SSOT)
   console.log('\nTest 3: Untested Envelopes Strict Gating');
-  const classA2UntestedFps = classifyMedia('sample_a2_60fps.mp4', {
-    video: { codec: 'hevc', codecTag: 'hev1', bitDepth: 8, width: 4096, height: 2048, level: 153, profile: 'Main', rFps: '60/1', avgFps: '60/1' }
-  });
-  assert(classA2UntestedFps.classification === MediaClass.NEEDS_BUCKET_CERTIFICATION, 'Untested rFps 60/1 routed to NEEDS_BUCKET_CERTIFICATION');
-
-  const class10bit = classifyMedia('sample_10bit.mp4', {
-    video: { codec: 'hevc', codecTag: 'hev1', bitDepth: 10, width: 3840, height: 1920, level: 153, profile: 'Main 10', rFps: '60/1', avgFps: '60/1' }
-  });
+  const cleanBase = { containerFormat: 'mov,mp4,m4a,3gp,3g2,mj2', videoCount: 1, audioCount: 1, subtitleCount: 0, otherStreams: [], chapterCount: 0, chapters: [], audio: { codec: 'aac', codecTag: 'mp4a', channels: 2, sampleRate: 44100 } };
+  const classA2UntestedFps = classifyMedia('sample_5400_60fps.mp4', { ...cleanBase, video: { codec: 'hevc', codecTag: 'hev1', bitDepth: 8, width: 5400, height: 2700, level: 180, profile: 'Main', rFps: '60/1', avgFps: '60/1' } });
+  assert(classA2UntestedFps.classification === MediaClass.NEEDS_BUCKET_CERTIFICATION, 'Uncertified 5400x2700 8-bit routed to NEEDS_BUCKET_CERTIFICATION');
+  const class10bit = classifyMedia('sample_10bit.mp4', { ...cleanBase, video: { codec: 'hevc', codecTag: 'hev1', bitDepth: 10, width: 3840, height: 1920, level: 153, profile: 'Main 10', rFps: '60/1', avgFps: '60/1' } });
   assert(class10bit.classification === MediaClass.NEEDS_DEVICE_PROBE, '10-bit HEVC routed to NEEDS_DEVICE_PROBE');
 
   // Test 4: Probe-layer BitDepth Resolution
