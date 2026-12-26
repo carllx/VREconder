@@ -87,23 +87,74 @@ assert.equal(JSON.parse(fs.readFileSync(m2Path, 'utf8')).entries[0].status, 'SWA
 assert.equal(fs.readFileSync(reg2, 'utf8').trim().split('\n').length, 1);
 console.log('  [PASS] 3. Registry appended + manifest write failure -> idempotent recovery (0 duplicates)');
 
-// 4. Pre-commit crash (ORIG_MOVED / NEW_MOVED before registry append) -> recovery restores original
+// 4. Pre-commit crash recovery restores original byte-for-byte (with verified real fingerprints)
 fs.writeFileSync(origPath, newBytes);
-fs.writeFileSync(`${origPath}.vreconder_roll_old`, origBytes);
+const realOrigTmp = `${origPath}.vreconder_roll_old`;
+fs.writeFileSync(realOrigTmp, origBytes);
+const realOrigFp3 = getMediaFingerprint(realOrigTmp).fingerprintId;
+const realNewFp3 = getMediaFingerprint(origPath).fingerprintId;
 const reg3 = path.join(tmp, 'reg3.jsonl');
 const tx3Path = path.join(tmp, 'tx3.json');
 const m3Path = path.join(tmp, 'manifest3.json');
-fs.writeFileSync(m3Path, JSON.stringify({ entries: [{ origFp: 'orig3', status: 'READY_TO_SWAP' }] }));
+fs.writeFileSync(m3Path, JSON.stringify({ entries: [{ origFp: realOrigFp3, status: 'READY_TO_SWAP' }] }));
 fs.writeFileSync(tx3Path, JSON.stringify({
-  phase: 'NEW_MOVED', origFp: 'orig3', origPath, oldOnG: `${origPath}.vreconder_roll_old`,
-  tmpOut, backupSha256: b1.sha256, newFp: getMediaFingerprint(origPath)?.fingerprintId
+  phase: 'NEW_MOVED', origFp: realOrigFp3, origPath, oldOnG: realOrigTmp,
+  tmpOut, backupSha256: b1.sha256, newFp: realNewFp3
 }));
 const rec3 = recoverPendingRollingTransaction({ txJournalPath: tx3Path, manifestPath: m3Path, registryPath: reg3 });
 assert.equal(rec3.recovered, true);
 assert.equal(rec3.action, 'ROLLED_BACK_TO_ORIGINAL');
 assert.equal(fs.readFileSync(origPath).equals(origBytes), true);
-assert.equal(fs.existsSync(`${origPath}.vreconder_roll_old`), false);
+assert.equal(fs.existsSync(realOrigTmp), false);
 console.log('  [PASS] 4. Pre-commit crash recovery restores original byte-for-byte');
+
+// 8. Registry committed BUT origPath fingerprint mismatches newFp -> MUST abort & preserve scene!
+const tx8Path = path.join(tmp, 'tx8.json');
+const reg8Path = path.join(tmp, 'reg8.jsonl');
+const conflictOrig = path.join(tmp, 'conflict.mp4');
+const conflictOld = `${conflictOrig}.vreconder_roll_old`;
+fs.writeFileSync(conflictOrig, Buffer.from('unexpected-third-file-bytes-123456'));
+fs.writeFileSync(conflictOld, origBytes);
+fs.writeFileSync(reg8Path, JSON.stringify({ replacesFingerprintId: 'orig8', fingerprintId: 'expectedNewFp8', backupSha256: b1.sha256 }) + '\n');
+fs.writeFileSync(tx8Path, JSON.stringify({
+  phase: 'REGISTRY_APPENDED', origFp: 'orig8', origPath: conflictOrig, oldOnG: conflictOld,
+  tmpOut, backupSha256: b1.sha256, newFp: 'expectedNewFp8'
+}));
+assert.throws(
+  () => recoverPendingRollingTransaction({ txJournalPath: tx8Path, manifestPath: m3Path, registryPath: reg8Path }),
+  /RECOVERY_IDENTITY_CONFLICT_REGISTRY_COMMITTED/
+);
+assert.equal(fs.existsSync(conflictOrig), true, 'Must preserve conflict file');
+assert.equal(fs.existsSync(conflictOld), true, 'Must preserve old file');
+console.log('  [PASS] 8. Registry committed + fingerprint mismatch aborts & preserves scene');
+
+// 9. Case 2 oldOnG identity mismatch -> MUST abort without deleting/renaming anything!
+const tx9Path = path.join(tmp, 'tx9.json');
+const oldBad = path.join(tmp, 'bad.mp4.vreconder_roll_old');
+fs.writeFileSync(oldBad, Buffer.from('wrong-old-file-bytes'));
+fs.writeFileSync(tx9Path, JSON.stringify({
+  phase: 'ORIG_MOVED', origFp: 'expectedOrig9', origPath: conflictOrig, oldOnG: oldBad,
+  tmpOut, backupSha256: b1.sha256, newFp: null
+}));
+assert.throws(
+  () => recoverPendingRollingTransaction({ txJournalPath: tx9Path, manifestPath: m3Path, registryPath: reg3 }),
+  /RECOVERY_OLD_FILE_IDENTITY_MISMATCH/
+);
+assert.equal(fs.existsSync(oldBad), true);
+console.log('  [PASS] 9. Case 2 oldOnG identity mismatch aborts & preserves scene');
+
+// 10. Case 3 pre-swap origPath mismatch -> MUST abort without clearing journal!
+const tx10Path = path.join(tmp, 'tx10.json');
+fs.writeFileSync(tx10Path, JSON.stringify({
+  phase: 'READY_TO_SWAP', origFp: 'expectedOrig10', origPath: conflictOrig, oldOnG: path.join(tmp, 'nonexistent.old'),
+  tmpOut, backupSha256: b1.sha256, newFp: null
+}));
+assert.throws(
+  () => recoverPendingRollingTransaction({ txJournalPath: tx10Path, manifestPath: m3Path, registryPath: reg3 }),
+  /RECOVERY_PRE_SWAP_IDENTITY_UNKNOWN/
+);
+assert.equal(JSON.parse(fs.readFileSync(tx10Path, 'utf8')).phase, 'READY_TO_SWAP');
+console.log('  [PASS] 10. Case 3 pre-swap identity mismatch preserves journal & scene');
 
 // 5. REAL multi-process concurrent registry writes (6 parallel Node child processes x 15 lines = 90)
 const concReg = path.join(tmp, 'concurrent_reg.jsonl');

@@ -160,12 +160,17 @@ export function recoverPendingRollingTransaction({
     ? JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
     : { entries: [] };
 
-  // Case 1: Registry already has this exact committed entry AND origPath matches newFp
+  // Case 1: Registry already has this exact committed entry
   const existingReg = newFp
     ? findMatchingRegistryEntry(registryPath, { replacesFingerprintId: origFp, fingerprintId: newFp, backupSha256 })
     : null;
   const origActualFp = hasOrig ? getMediaFingerprint(origPath)?.fingerprintId : null;
-  if (existingReg && hasOrig && origActualFp === newFp) {
+  const oldActualFp = hasOld ? getMediaFingerprint(oldOnG)?.fingerprintId : null;
+
+  if (existingReg) {
+    if (!hasOrig || !origActualFp || origActualFp !== newFp) {
+      throw new Error(`RECOVERY_IDENTITY_CONFLICT_REGISTRY_COMMITTED:expected=${newFp}:actual=${origActualFp || 'MISSING_OR_UNREADABLE'}`);
+    }
     const manifest = loadManifest();
     const entry = manifest.entries.findLast(e => e.origFp === origFp);
     if (entry && entry.status !== 'SWAPPED_OK') {
@@ -183,10 +188,15 @@ export function recoverPendingRollingTransaction({
     return { recovered: true, action: 'COMPLETED_COMMIT_FROM_REGISTRY', origFp, newFp };
   }
 
-  // Case 2: Pre-commit crash — oldOnG exists -> safely restore oldOnG -> origPath
+  // Case 2: Pre-commit crash — oldOnG exists -> verify identity of BOTH oldOnG and origPath before rollback
   if (hasOld) {
+    if (!oldActualFp || oldActualFp !== origFp) {
+      throw new Error(`RECOVERY_OLD_FILE_IDENTITY_MISMATCH:expected=${origFp}:actual=${oldActualFp || 'UNREADABLE'}`);
+    }
     if (hasOrig) {
-      // Preserve new file to tmpOut if tmpOut doesn't exist, else discard duplicate new file
+      if (!origActualFp || (newFp && origActualFp !== newFp)) {
+        throw new Error(`RECOVERY_ORIG_PATH_IDENTITY_UNKNOWN:expected=${newFp || 'UNKNOWN'}:actual=${origActualFp || 'UNREADABLE'}`);
+      }
       if (tmpOut && !hasTmp) fs.renameSync(origPath, tmpOut);
       else unlinkFn(origPath);
     }
@@ -204,8 +214,11 @@ export function recoverPendingRollingTransaction({
     return { recovered: true, action: 'ROLLED_BACK_TO_ORIGINAL', origFp };
   }
 
-  // Case 3: Original still in place, no oldOnG (interrupted before swap)
+  // Case 3: Original still in place, no oldOnG (interrupted before swap) — verify origPath matches origFp
   if (hasOrig && !hasOld) {
+    if (!origActualFp || origActualFp !== origFp) {
+      throw new Error(`RECOVERY_PRE_SWAP_IDENTITY_UNKNOWN:expected=${origFp}:actual=${origActualFp || 'UNREADABLE'}`);
+    }
     tx.phase = 'ROLLED_BACK';
     tx.recoveredAt = new Date().toISOString();
     writeJsonFn(txJournalPath, tx);
