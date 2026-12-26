@@ -15,7 +15,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { buildPriorityProbeQueue } from './src/server/batch-probe-runner.mjs';
+import { buildPriorityProbeQueue, createMultiBatchProbeSession } from './src/server/batch-probe-runner.mjs';
+import { setActiveBatchProbeSession } from './src/server/preflight-router.mjs';
 import { AuditCategory, classifyAuditAsset } from './src/normalization/library-auto-audit.mjs';
 import { DeviceProbeCache, POLICY_VERSION } from './src/preflight/device-probe-cache.mjs';
 import { getLocalIPs } from './src/server/cert-helper.mjs';
@@ -166,6 +167,49 @@ export function sanitizePlanForOutput(plan) {
   };
 }
 
+export async function startPriorityProbeServer({
+  plan,
+  httpPort = DEFAULT_HTTP_PORT,
+  httpsPort = DEFAULT_HTTPS_PORT,
+  host = '0.0.0.0',
+  certsDir,
+  dataDir,
+  quiet = false,
+  disableHttps = false,
+  manifestIdPrefix = 'priority_probe',
+  resumeFromCheckpoint = true,
+  defaultTimeoutMs
+} = {}) {
+  const isolatedDataDir = dataDir ? path.resolve(dataDir) : fs.mkdtempSync(path.join(os.tmpdir(), 'vreconder-priority-probe-'));
+  fs.mkdirSync(isolatedDataDir, { recursive: true });
+
+  const session = createMultiBatchProbeSession({
+    batches: plan?.batches || [],
+    manifestIdPrefix,
+    registryBaseDir: isolatedDataDir,
+    defaultTimeoutMs,
+    resumeFromCheckpoint
+  });
+  setActiveBatchProbeSession(session);
+  void session.start();
+  await new Promise((r) => setImmediate(r));
+
+  const srv = await createVreconderServer({
+    host,
+    httpPort,
+    httpsPort,
+    certsDir,
+    disableHttps,
+    dataDir: isolatedDataDir,
+    autoScan: false,
+    disableHeartbeat: true,
+    quiet,
+    pilot: { enabled: false }
+  });
+
+  return { srv, session, dataDir: isolatedDataDir, plan };
+}
+
 async function main() {
   const args = parseLauncherArgs(process.argv.slice(2));
   const factsPath = path.join(args.cacheDir, 'media_health_facts_cache.json');
@@ -198,22 +242,18 @@ async function main() {
     return;
   }
 
-  const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vreconder-priority-probe-'));
   const localIps = getLocalIPs();
   const primaryIp = localIps.find((ip) => ip.startsWith('192.168.')) || localIps[0] || '127.0.0.1';
-
-  const srv = await createVreconderServer({
+  const { srv, dataDir: tempDataDir } = await startPriorityProbeServer({
+    plan,
     httpPort: args.httpPort,
-    httpsPort: args.httpsPort,
-    dataDir: tempDataDir,
-    autoScan: false,
-    disableHeartbeat: true,
-    pilot: { enabled: false }
+    httpsPort: args.httpsPort
   });
 
   console.log('Priority Probe Server started (isolated storage, non-colliding ports).');
   console.log(`  Isolated dataDir: ${tempDataDir}`);
   console.log(`  Selected: ${plan.totalSelected} items (${plan.historicalCount} historical + ${plan.tenBitRepCount} 10-bit reps) in ${plan.batches.length} batches of ${plan.batchSize}`);
+  console.log(`  Active batch state URL: http://127.0.0.1:${srv.httpPort}/api/batch-probe/state`);
   console.log(`  CA onboarding URL: http://${primaryIp}:${srv.httpPort}/`);
   console.log(`  Pairing probe URL: https://${primaryIp}:${srv.httpsPort}/compat-preflight?mode=batch`);
 }

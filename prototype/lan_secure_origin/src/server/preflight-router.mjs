@@ -8,7 +8,7 @@ import { preflightIncomingMedia } from '../preflight/intake-preflight.mjs';
 import { getMediaFingerprint } from '../normalization/fingerprint.mjs';
 import { recordIncident } from '../telemetry/incident-store.mjs';
 import { isLoopbackIp } from './cert-helper.mjs';
-import { createRemoteBatchProbeSession } from './batch-probe-runner.mjs';
+import { createMultiBatchProbeSession, createRemoteBatchProbeSession } from './batch-probe-runner.mjs';
 import { loadHealthRegistry, recordHealthResult } from '../health/media-health-store.mjs';
 
 const PROTOTYPE_BASE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -169,6 +169,50 @@ export const engineInitPromise = engine.initialize().then(initResult => {
   console.error(`[NormalizationEngine] Startup initialization error:`, err);
   return { ok: false, status: 'INITIALIZATION_FAILED', error: err.message };
 });
+
+export function setActiveBatchProbeSession(session) {
+  activeBatchSession = session || null;
+  return activeBatchSession;
+}
+
+export function getActiveBatchProbeSession() {
+  return activeBatchSession;
+}
+
+function buildReportOutcome(p, req, finalVerdict, metaOk, rangeOk, vw, vh, rvfc, curT) {
+  const decode = p.decode && typeof p.decode === 'object' ? p.decode : {};
+  const deviceEnv = p.deviceEnv && typeof p.deviceEnv === 'object'
+    ? p.deviceEnv
+    : (req.headers['user-agent'] ? { userAgent: String(req.headers['user-agent']).slice(0, 300) } : null);
+  return {
+    verdict: finalVerdict,
+    errorCode: p.errorCode || null,
+    errorMessage: p.reason || p.errorMessage || null,
+    failureCategory: p.failureCategory || null,
+    mediaErrorCode: p.mediaErrorCode || null,
+    l1Verdict: p.l1Verdict ?? null,
+    l2Verdict: p.l2Verdict ?? null,
+    sustainedPlaySec: p.sustainedPlaySec ?? null,
+    sustainedRvfcDelta: p.sustainedRvfcDelta ?? null,
+    seekRecovered: typeof p.seekRecovered === 'boolean' ? p.seekRecovered : null,
+    seekTargetSec: p.seekTargetSec ?? null,
+    seekLandedSec: p.seekLandedSec ?? null,
+    postSeekRvfcDelta: p.postSeekRvfcDelta ?? null,
+    deviceEnv,
+    fingerprintId: p.fingerprintId || null,
+    videoWidth: vw || decode.videoWidth || 0,
+    videoHeight: vh || decode.videoHeight || 0,
+    rvfcFrameCount: rvfc || decode.rVFC || 0,
+    rVFC: rvfc || decode.rVFC || 0,
+    currentTimeSec: curT || decode.currentTime || 0,
+    currentTime: curT || decode.currentTime || 0,
+    durationSec: Number(p.durationSec ?? decode.durationSec ?? 0),
+    readyState: p.readyState ?? decode.readyState ?? null,
+    metadataLoaded: metaOk,
+    rangeOk,
+    rangeStatus: p.rangeStatus ?? null
+  };
+}
 
 /**
  * Handles Preflight and Normalization API routes.
@@ -400,12 +444,20 @@ export function handlePreflightRoutes(req, res, pathname, __dirname, allowedRoot
     }
     if (pathname === '/api/batch-probe/start' && req.method === 'POST') {
       readJsonBody(req).then((p) => {
-        if (!Array.isArray(p.items)) return sendJson(res, 400, { ok: false, error: 'items array is required' });
         const baseDir = p.registryBaseDir ? path.resolve(p.registryBaseDir) : PROTOTYPE_BASE_DIR;
-        activeBatchSession = createRemoteBatchProbeSession({
-          items: p.items, manifestId: p.manifestId, timeoutMs: p.timeoutMs, maxSamples: p.maxSamples || 8,
-          registryBaseDir: baseDir, loadRegistry: loadHealthRegistry, resolveMediaPath, getFingerprint: getMediaFingerprint
-        });
+        if (Array.isArray(p.batches)) {
+          activeBatchSession = createMultiBatchProbeSession({
+            batches: p.batches, manifestIdPrefix: p.manifestIdPrefix || p.manifestId || 'priority_probe',
+            registryBaseDir: baseDir, defaultTimeoutMs: p.timeoutMs,
+            resumeFromCheckpoint: p.resumeFromCheckpoint !== false, resolveMediaPath, getFingerprint: getMediaFingerprint
+          });
+        } else {
+          if (!Array.isArray(p.items)) return sendJson(res, 400, { ok: false, error: 'items or batches array is required' });
+          activeBatchSession = createRemoteBatchProbeSession({
+            items: p.items, manifestId: p.manifestId, timeoutMs: p.timeoutMs, maxSamples: p.maxSamples || 8,
+            registryBaseDir: baseDir, loadRegistry: loadHealthRegistry, resolveMediaPath, getFingerprint: getMediaFingerprint
+          });
+        }
         void activeBatchSession.start();
         return sendJson(res, 200, { ok: true, ...activeBatchSession.getState() });
       }).catch(err => sendJson(res, 400, { ok: false, error: err.message }));
@@ -416,30 +468,46 @@ export function handlePreflightRoutes(req, res, pathname, __dirname, allowedRoot
         if (!activeBatchSession) return sendJson(res, 409, { ok: false, error: 'No active batch probe session' });
         const sampleId = String(p.sampleId || p.id || '').trim();
         if (!sampleId) return sendJson(res, 400, { ok: false, error: 'Missing sampleId' });
-        const vw = Number(p.videoWidth || 0), vh = Number(p.videoHeight || 0), rvfc = Number(p.rvfcFrameCount || 0), curT = Number(p.currentTimeSec || 0);
+        const vw = Number(p.videoWidth ?? p.decode?.videoWidth ?? 0);
+        const vh = Number(p.videoHeight ?? p.decode?.videoHeight ?? 0);
+        const rvfc = Number(p.rvfcFrameCount ?? p.rVFC ?? p.decode?.rVFC ?? 0);
+        const curT = Number(p.currentTimeSec ?? p.currentTime ?? p.decode?.currentTime ?? 0);
         const rangeOk = p.rangeOk === true || Number(p.rangeStatus) === 206 || Number(p.rangeStatus) === 200;
-        const metaOk = p.metadataLoaded === true || Number(p.readyState) >= 1;
+        const metaOk = p.metadataLoaded === true || Number(p.readyState ?? p.decode?.readyState) >= 1;
         const rawV = String(p.verdict || '').trim().toUpperCase();
         const passOk = rawV === 'PASS_VIDEO' && rangeOk && metaOk && vw > 0 && vh > 0 && (rvfc > 0 || curT > 0.2);
         const finalVerdict = passOk ? 'PASS_VIDEO' : (rawV === 'TIMEOUT' ? 'TIMEOUT' : 'FAIL');
-        const sub = activeBatchSession.submitReport(sampleId, { verdict: finalVerdict, errorCode: p.errorCode || null, errorMessage: p.reason || null });
+        const outcome = buildReportOutcome(p, req, finalVerdict, metaOk, rangeOk, vw, vh, rvfc, curT);
+        const sub = activeBatchSession.submitReport(sampleId, outcome);
         if (!sub.ok) return sendJson(res, 409, { ok: false, error: sub.error });
         const info = sub.sampleInfo || {};
         const resolved = info.filePath || (info.relPath && typeof resolveMediaPath === 'function' ? resolveMediaPath(info.relPath) : null);
-        const fpId = info.fingerprintId || (resolved ? getMediaFingerprint(resolved)?.fingerprintId : null);
+        const fpId = info.fingerprintId || outcome.fingerprintId || (resolved ? getMediaFingerprint(resolved)?.fingerprintId : null);
+        const targetBaseDir = activeBatchSession.registryBaseDir || PROTOTYPE_BASE_DIR;
         const rec = recordHealthResult({
           fingerprintId: fpId || sampleId, neutralId: sampleId, filePath: resolved || info.relPath || sampleId,
           probeVerdict: finalVerdict, finalHealthState: passOk ? 'HEALTHY_DIRECT' : 'DEVICE_PROBE_FAILED',
           deviceContext: {
-            videoWidth: vw, videoHeight: vh, ...(rvfc > 0 ? { rvfcFrameCount: rvfc } : (passOk ? {} : { rvfcFrameCount: 0 })),
-            currentTimeSec: curT, durationSec: Number(p.durationSec || 0), rangeStatus: p.rangeStatus ?? null,
-            errorCode: p.errorCode || null, reason: p.reason || null, userAgent: req.headers['user-agent'] || ''
+            videoWidth: outcome.videoWidth, videoHeight: outcome.videoHeight,
+            ...(rvfc > 0 ? { rvfcFrameCount: rvfc } : (passOk ? {} : { rvfcFrameCount: 0 })),
+            currentTimeSec: outcome.currentTimeSec, durationSec: outcome.durationSec,
+            rangeStatus: outcome.rangeStatus, errorCode: outcome.errorCode, mediaErrorCode: outcome.mediaErrorCode,
+            failureCategory: outcome.failureCategory, reason: outcome.errorMessage,
+            l1Verdict: outcome.l1Verdict, l2Verdict: outcome.l2Verdict,
+            sustainedPlaySec: outcome.sustainedPlaySec, sustainedRvfcDelta: outcome.sustainedRvfcDelta,
+            seekRecovered: outcome.seekRecovered, seekTargetSec: outcome.seekTargetSec,
+            seekLandedSec: outcome.seekLandedSec, postSeekRvfcDelta: outcome.postSeekRvfcDelta,
+            deviceEnv: outcome.deviceEnv, userAgent: req.headers['user-agent'] || ''
           }
-        }, activeBatchSession.registryBaseDir || PROTOTYPE_BASE_DIR);
+        }, targetBaseDir);
         if (fpId) {
-          if (passOk) probeCache.set(fpId, { canPlay: true, videoWidth: vw, videoHeight: vh, rvfcFrameCount: rvfc || 1, currentTimeSec: curT, source: 'batch_probe_report', probeTimestamp: rec.timestamp }, 'safari-ios');
-          else probeCache.delete(fpId, 'safari-ios');
-          admissionCache.delete(fpId);
+          const isIsolated = path.resolve(targetBaseDir).toLowerCase() !== path.resolve(PROTOTYPE_BASE_DIR).toLowerCase();
+          const targetProbeCache = isIsolated
+            ? new DeviceProbeCache(path.join(targetBaseDir, 'device_probe_cache.json'))
+            : probeCache;
+          if (passOk) targetProbeCache.set(fpId, { canPlay: true, videoWidth: vw, videoHeight: vh, rvfcFrameCount: rvfc || 1, currentTimeSec: curT, source: 'batch_probe_report', probeTimestamp: rec.timestamp }, 'safari-ios');
+          else targetProbeCache.delete(fpId, 'safari-ios');
+          if (!isIsolated) admissionCache.delete(fpId);
         }
         return sendJson(res, 200, { ok: true, verdict: finalVerdict, passed: passOk, sampleId, ...activeBatchSession.getState() });
       }).catch(err => sendJson(res, 400, { ok: false, error: err.message }));

@@ -60,40 +60,11 @@ export function classifyProbeFailure(rawResult = null, error = null) {
   const errMsg = String(rawResult?.errorMessage || rawResult?.reason || error?.message || '');
   const rawVerdict = String(rawResult?.verdict || error?.rawVerdict || '').trim().toUpperCase();
   const explicitCat = String(rawResult?.failureCategory || error?.failureCategory || '').trim().toUpperCase();
-
   if (VALID_FAILURE_CATEGORIES.has(explicitCat)) return explicitCat;
-  if (rawVerdict === PROBE_OUTCOMES.TIMEOUT || rawResult?.timedOut === true || errCode === 'PROBE_TIMEOUT' || errName === 'TimeoutError') {
-    return FAILURE_CATEGORIES.TIMEOUT;
-  }
-  if (
-    errName === 'NotAllowedError'
-    || errCode === 'AUTOPLAY_POLICY_BLOCKED'
-    || errCode === 'NOT_ALLOWED_ERROR'
-    || /autoplay|notallowederror|user gesture|play\(\)\s*failed/i.test(errMsg)
-  ) {
-    return FAILURE_CATEGORIES.AUTOPLAY_POLICY_BLOCKED;
-  }
-  if (
-    rawResult?.rangeOk === false
-    || errCode.startsWith('HTTP_')
-    || errCode.startsWith('NETWORK_')
-    || errCode === 'MEDIA_ERR_NETWORK'
-    || errCode === 'MEDIA_ERR_ABORTED'
-    || /econnreset|network|fetch\s*fail|range probe|socket/i.test(errMsg)
-  ) {
-    return FAILURE_CATEGORIES.TRANSPORT_ERROR;
-  }
-  if (
-    errCode === 'MEDIA_ERR_DECODE'
-    || errCode === 'MEDIA_ERR_SRC_NOT_SUPPORTED'
-    || errCode === 'ZERO_FRAMES'
-    || errCode === 'NO_VIDEO_FRAME'
-    || errCode === 'DECODE_FAIL'
-    || rawVerdict === 'NO_VIDEO_FRAME'
-    || /decode|src_not_supported|zero.?frame|codec|no video/i.test(errMsg)
-  ) {
-    return FAILURE_CATEGORIES.DECODE_ERROR;
-  }
+  if (rawVerdict === PROBE_OUTCOMES.TIMEOUT || rawResult?.timedOut === true || errCode === 'PROBE_TIMEOUT' || errName === 'TimeoutError') return FAILURE_CATEGORIES.TIMEOUT;
+  if (errName === 'NotAllowedError' || errCode === 'AUTOPLAY_POLICY_BLOCKED' || errCode === 'NOT_ALLOWED_ERROR' || /autoplay|notallowederror|user gesture|play\(\)\s*failed/i.test(errMsg)) return FAILURE_CATEGORIES.AUTOPLAY_POLICY_BLOCKED;
+  if (rawResult?.rangeOk === false || errCode.startsWith('HTTP_') || errCode.startsWith('NETWORK_') || errCode === 'MEDIA_ERR_NETWORK' || errCode === 'MEDIA_ERR_ABORTED' || /econnreset|network|fetch\s*fail|range probe|socket/i.test(errMsg)) return FAILURE_CATEGORIES.TRANSPORT_ERROR;
+  if (errCode === 'MEDIA_ERR_DECODE' || errCode === 'MEDIA_ERR_SRC_NOT_SUPPORTED' || errCode === 'ZERO_FRAMES' || errCode === 'NO_VIDEO_FRAME' || errCode === 'DECODE_FAIL' || rawVerdict === 'NO_VIDEO_FRAME' || /decode|src_not_supported|zero.?frame|codec|no video/i.test(errMsg)) return FAILURE_CATEGORIES.DECODE_ERROR;
   return FAILURE_CATEGORIES.UNKNOWN;
 }
 
@@ -122,13 +93,13 @@ function sanitizeDeviceEnv(rawEnv) {
 }
 
 function extractL2Fields(raw = null) {
-  const src = raw && typeof raw === 'object' ? raw : {};
+  const s = raw && typeof raw === 'object' ? raw : {};
   return {
-    l1Verdict: src.l1Verdict ? String(src.l1Verdict) : null, l2Verdict: src.l2Verdict ? String(src.l2Verdict) : null,
-    sustainedPlaySec: toFiniteOrNull(src.sustainedPlaySec),
-    seekRecovered: typeof src.seekRecovered === 'boolean' ? src.seekRecovered : null,
-    seekTargetSec: toFiniteOrNull(src.seekTargetSec), seekLandedSec: toFiniteOrNull(src.seekLandedSec),
-    postSeekRvfcDelta: toFiniteOrNull(src.postSeekRvfcDelta)
+    l1Verdict: s.l1Verdict ? String(s.l1Verdict) : null, l2Verdict: s.l2Verdict ? String(s.l2Verdict) : null,
+    sustainedPlaySec: toFiniteOrNull(s.sustainedPlaySec), sustainedRvfcDelta: toFiniteOrNull(s.sustainedRvfcDelta),
+    seekRecovered: typeof s.seekRecovered === 'boolean' ? s.seekRecovered : null,
+    seekTargetSec: toFiniteOrNull(s.seekTargetSec), seekLandedSec: toFiniteOrNull(s.seekLandedSec),
+    postSeekRvfcDelta: toFiniteOrNull(s.postSeekRvfcDelta)
   };
 }
 
@@ -371,30 +342,16 @@ export function createBatchProbeRunner({
       }
 
       const record = {
-        index: i,
-        id: entry.id,
-        fingerprintId: outcome.fingerprintId,
-        category: entry.category,
-        verdict: outcome.verdict,
-        rawVerdict: outcome.rawVerdict,
-        passed: outcome.verdict === PROBE_OUTCOMES.PASS_VIDEO,
-        timedOut: outcome.verdict === PROBE_OUTCOMES.TIMEOUT,
-        failureCategory: outcome.failureCategory,
-        errorCode: outcome.errorCode,
-        mediaErrorCode: outcome.mediaErrorCode,
-        errorMessage: outcome.errorMessage,
-        decode: outcome.decode,
-        l1Verdict: outcome.l1Verdict,
-        l2Verdict: outcome.l2Verdict,
-        sustainedPlaySec: outcome.sustainedPlaySec,
-        seekRecovered: outcome.seekRecovered,
-        seekTargetSec: outcome.seekTargetSec,
-        seekLandedSec: outcome.seekLandedSec,
-        postSeekRvfcDelta: outcome.postSeekRvfcDelta,
-        deviceEnv: outcome.deviceEnv,
-        timeoutMs,
-        durationMs: Date.now() - startedMs,
-        recordedAt: new Date().toISOString()
+        index: i, id: entry.id, fingerprintId: outcome.fingerprintId, category: entry.category,
+        verdict: outcome.verdict, rawVerdict: outcome.rawVerdict,
+        passed: outcome.verdict === PROBE_OUTCOMES.PASS_VIDEO, timedOut: outcome.verdict === PROBE_OUTCOMES.TIMEOUT,
+        failureCategory: outcome.failureCategory, errorCode: outcome.errorCode, mediaErrorCode: outcome.mediaErrorCode,
+        errorMessage: outcome.errorMessage, decode: outcome.decode,
+        l1Verdict: outcome.l1Verdict, l2Verdict: outcome.l2Verdict,
+        sustainedPlaySec: outcome.sustainedPlaySec, sustainedRvfcDelta: outcome.sustainedRvfcDelta,
+        seekRecovered: outcome.seekRecovered, seekTargetSec: outcome.seekTargetSec,
+        seekLandedSec: outcome.seekLandedSec, postSeekRvfcDelta: outcome.postSeekRvfcDelta,
+        deviceEnv: outcome.deviceEnv, timeoutMs, durationMs: Date.now() - startedMs, recordedAt: new Date().toISOString()
       };
 
       state.results.push(record);
@@ -545,23 +502,38 @@ export function createRemoteBatchProbeSession({
   };
 }
 
-/** Auto-advances through multiple bounded batches (e.g., 16 = 2x8) in a single start() when checkpointed. */
+/** Auto-advances through multiple bounded batches (e.g., 16 = 2x8) in a single start() when checkpointed. Supports remote submitReport mode when probeSample is omitted. */
 export function createMultiBatchProbeSession({
-  batches = [],
-  manifestIdPrefix = 'priority_probe',
-  registryBaseDir,
-  probeSample,
-  defaultTimeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
-  resumeFromCheckpoint = true
+  batches = [], manifestIdPrefix = 'priority_probe', registryBaseDir, probeSample,
+  defaultTimeoutMs = DEFAULT_PROBE_TIMEOUT_MS, resumeFromCheckpoint = true, resolveMediaPath, getFingerprint
 } = {}) {
-  const validBatches = batches.filter((b) => Array.isArray(b) && b.length > 0);
+  const metaById = new Map();
+  const validBatches = batches.filter((b) => Array.isArray(b) && b.length > 0).map((b, bi) => b.map((raw, si) => {
+    const relPath = String(raw.relPath || raw.path || '').trim() || null;
+    const filePath = raw.filePath || raw.fullPath || (relPath && typeof resolveMediaPath === 'function' ? resolveMediaPath(relPath) : null);
+    const fp = raw.fingerprintId || (filePath && typeof getFingerprint === 'function' ? getFingerprint(filePath)?.fingerprintId : null);
+    const id = String(raw.sampleId || raw.id || relPath || fp || `b${bi + 1}_s${si + 1}`).trim();
+    const streamUrl = String(raw.streamUrl || raw.url || (relPath ? `/video?path=${encodeURIComponent(relPath)}` : `/video?id=${encodeURIComponent(id)}`)).trim();
+    metaById.set(id, { relPath, filePath, fingerprintId: fp || null, category: raw.category });
+    return { ...raw, id, streamUrl, timeoutMs: raw.timeoutMs || defaultTimeoutMs };
+  }));
   const totalSamples = validBatches.reduce((sum, b) => sum + b.length, 0);
-  const allResults = [];
-  let currentBatchIndex = 0;
-  let status = 'IDLE';
-  let activeRunner = null;
-  let startPromise = null;
-
+  const completedResults = [];
+  let currentBatchIndex = 0, status = totalSamples > 0 ? 'IDLE' : 'COMPLETED', activeRunner = null, startPromise = null, pendingSample = null;
+  const makeRemoteProbe = (entry, { signal }) => new Promise((resolve, reject) => {
+    const meta = metaById.get(entry.id) || {};
+    const onAbort = () => {
+      if (pendingSample?.sampleId === entry.id) pendingSample = null;
+      const err = new Error(`Sample "${entry.id}" timed out`); err.code = 'PROBE_TIMEOUT'; reject(err);
+    };
+    if (signal.aborted) return onAbort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    pendingSample = {
+      sampleId: entry.id,
+      sampleInfo: { index: entry.index, sampleId: entry.id, id: entry.id, relPath: meta.relPath || entry.id, streamUrl: entry.streamUrl, category: meta.category || entry.category, fingerprintId: meta.fingerprintId, filePath: meta.filePath, timeoutMs: entry.timeoutMs },
+      resolve: (res) => { signal.removeEventListener('abort', onAbort); resolve(res); }
+    };
+  });
   const executeAll = async () => {
     status = 'RUNNING';
     for (let idx = 0; idx < validBatches.length; idx += 1) {
@@ -569,28 +541,36 @@ export function createMultiBatchProbeSession({
       const mId = `${manifestIdPrefix}_b${idx + 1}`;
       const persistPath = registryBaseDir ? path.join(registryBaseDir, `${mId}_checkpoint.json`) : null;
       activeRunner = createBatchProbeRunner({
-        items: validBatches[idx], maxSamples: 8, manifestId: mId,
-        defaultTimeoutMs, persistPath, resumeFromCheckpoint, probeSample
+        items: validBatches[idx], maxSamples: 8, manifestId: mId, defaultTimeoutMs, persistPath,
+        resumeFromCheckpoint, probeSample: typeof probeSample === 'function' ? probeSample : makeRemoteProbe
       });
       const done = await activeRunner.start();
-      allResults.push(...done.results);
+      completedResults.push(...done.results);
+      activeRunner = null;
     }
-    status = 'COMPLETED';
-    activeRunner = null;
-    return {
-      status, totalBatches: validBatches.length, totalSamples,
-      completedSamples: allResults.length, results: allResults.slice(),
-      summary: summarizeBatchProbeResults(allResults)
-    };
+    status = 'COMPLETED'; pendingSample = null;
+    return { status, totalBatches: validBatches.length, totalSamples, completedSamples: completedResults.length, results: completedResults.slice(), summary: summarizeBatchProbeResults(completedResults) };
   };
-
   return {
-    start() { return startPromise || (startPromise = executeAll()); },
-    pause: () => (activeRunner ? activeRunner.pause() : false),
-    resume: () => (activeRunner ? activeRunner.resume() : false),
-    getState: () => ({
-      status, currentBatchIndex, totalBatches: validBatches.length,
-      totalSamples, completedSamples: allResults.length, results: allResults.slice()
-    })
+    registryBaseDir,
+    start() { return startPromise || (startPromise = totalSamples > 0 ? executeAll() : Promise.resolve({ status: 'COMPLETED', totalBatches: 0, totalSamples: 0, completedSamples: 0, results: [], summary: summarizeBatchProbeResults([]) })); },
+    pause: () => (activeRunner ? (status = activeRunner.pause() ? 'PAUSED' : status, status === 'PAUSED') : false),
+    resume: () => (activeRunner ? (activeRunner.resume() ? (status = 'RUNNING', true) : false) : false),
+    submitReport(sampleId, outcome) {
+      if (!pendingSample || pendingSample.sampleId !== sampleId) return { ok: false, error: `No active sample matching "${sampleId}"` };
+      const target = pendingSample; pendingSample = null; target.resolve(outcome);
+      return { ok: true, sampleInfo: target.sampleInfo };
+    },
+    getState() {
+      const live = activeRunner ? activeRunner.getState().results : [];
+      const results = completedResults.concat(live);
+      const curBatch = activeRunner ? activeRunner.getState() : null;
+      return {
+        manifestId: `${manifestIdPrefix}_b${Math.min(currentBatchIndex + 1, Math.max(1, validBatches.length))}`,
+        manifestIdPrefix, status: curBatch?.status === 'PAUSED' ? 'PAUSED' : status,
+        currentBatchIndex, totalBatches: validBatches.length, totalSamples,
+        completedSamples: results.length, currentSample: (status === 'RUNNING' && pendingSample) ? pendingSample.sampleInfo : null, results
+      };
+    }
   };
 }
