@@ -23,3 +23,10 @@ Single-context (`CONTEXT.md` + `docs/adr/`). See `docs/agents/domain.md`.
 ## Code structure guardrails
 
 Hand-written source/code files must not exceed **600 physical lines**, including throwaway prototypes. Refactor by responsibility before crossing the limit, and do not add behavior to an already-oversized source file until a safe modular seam is created. See `docs/agents/code-structure.md`.
+
+## Worktree lifecycle rules
+
+- **Default workspace**: Develop directly in the primary repository directory (`E:\PROJECTS\VREconder`). Do **not** create a new `git worktree` per phase, task, or issue.
+- **Temporary worktrees only**: Create a temporary worktree only when parallel isolation is genuinely required (e.g., concurrent conflicting edits or isolated baseline comparison).
+- **Mandatory cleanup**: Before removing any temporary worktree, inspect untracked and ignored files (`git status --short --ignored`), back up any valuable/uncertain runtime or cert data, remove cleanly with `git worktree remove <path>` (without `--force` or `git clean` unless explicitly authorized), and preserve branches unless cleanup is requested.
+

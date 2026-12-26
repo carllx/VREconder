@@ -79,3 +79,10 @@ canonical_repair_probe_results.jsonl
 prototype/lan_secure_origin/canonical_exact_file_authorization.json
 canonical_exact_file_authorization.json
 *exact_file_authorization*.json
+normalization_journal.json
+prototype/lan_secure_origin/normalization_journal.json
+device_probe_cache.json
+prototype/lan_secure_origin/device_probe_cache.json
+prototype/lan_secure_origin/certs/
+prototype/lan_secure_origin/prototype/
+prototype/lan_secure_origin/test_scratch_*/
