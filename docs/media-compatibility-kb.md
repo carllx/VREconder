@@ -74,9 +74,15 @@ All media-producing paths MUST target a single rule source (`compatibility-certi
   - `test-issue22-rule-consistency.mjs` (7/7; Issue #22 rule-source & output-gate contract)
   - `test-repair-faststart.mjs` (5/5; faststart `-movflags +faststart` & fail-closed rule bounds)
   - `test-normalization-backup-retention.mjs` (73/73; `keepBackup` crash recovery & cross-drive `backupDir` prechecks)
+  - `test-rolling-backup-gate.mjs` (6/6; 7-gate rolling backup retention & protected non-media file guards)
   - `tests/test_media_gate.py` (20/20; safe temp-publish & `remove_on_failure` guards)
 
 ## 6. Batch-Probe Operations Lessons (`hvc1` vs `hev1` & Remote Reliability)
+
+### Rolling-Backup Storage Policy (Updated 2026-12-26)
+- Do **not** retain permanent dual full-library copies when disk space is tight. Operate in **bounded rolling batches** (e.g. `≤ 100 GiB` per batch): backup → lossless remux → verify → load in production player → verify on-device → release original backup.
+- Deleting any original backup **MUST** pass `evaluateRollingBackupRelease` (`src/normalization/rolling-backup-gate.mjs`) — all 7 gates fail-closed: (1) no re-encoding, (2) streams/packets/duration match, (3) chapters & metadata intact, (4) production player loaded repaired file, (5) real iPhone L1 + L2 sustained playback & seek recovery verified, (6) history/favorites/VR prefs intact, (7) no open transaction or recovery anomaly.
+- **Never** delete configs, ledgers (`ledger.journal.ndjson`), registries, caches, certs, or audit manifests/logs. Every backup release must append an immutable audit receipt (`deletionLogPath`).
 
 - **Always distinguish `hvc1` vs `hev1`**: Verified `10-bit Main 10` **`hvc1`** files passed real iPhone `iOS 18.7` Safari `L1_PASS + L2_PASS` (`7/7`, including `8192×4096` 8K, `sustainedPlaySec 5.04–5.08s`, midpoint `seekRecovered: true`, `+1..+4` post-seek `rVFC` frames). This does **NOT** automatically authorize bulk `hev1 -> hvc1` rewriting or expand `repair-rules.mjs`.
 - **Single timer owner (no double-timer)**: `batch-probe-runner.mjs` MUST run with `disableRunnerTimeout: true` when `multi-batch-probe-session.mjs` manages `startTimeoutOnClaim: true` (otherwise `buildBatchProbeManifest` clamps `timeoutMs` to `60s` and times out unclaimed tasks).
