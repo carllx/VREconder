@@ -151,7 +151,10 @@ export async function createVreconderServer(options = {}) {
       return;
     }
 
-    const authCheck = pilot.authorizeLegacyRoute(req, res, pathname, isHttps);
+    const probeRel = (options.allowPairingFreeProbe === true && isHttps && pathname === '/video' && req.method === 'GET' && urlObj.searchParams.get('batchProbe') === '1')
+      ? urlObj.searchParams.get('path') : null;
+    const isPairingFreeProbeVideo = Boolean(probeRel && isActiveBatchProbeTarget(resolveSecureMediaPath(probeRel, controlledManager)));
+    const authCheck = isPairingFreeProbeVideo ? { handled: false, allowed: true, auth: null } : pilot.authorizeLegacyRoute(req, res, pathname, isHttps);
     if (authCheck.handled || !authCheck.allowed) {
       return;
     }

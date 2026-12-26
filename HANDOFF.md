@@ -11,7 +11,10 @@
      - **`10 / 10` 历史证据不足的 `10-bit Main 10` `hvc1` 文件**：全部 **`L1_PASS + L2_PASS`**（HTTP `206`、持续播放 `5.04–5.10s`、`rVFC` 持续增量 `+151..+278` 帧、中段 `seekRecovered: true`、`postSeekRvfcDelta` `+1..+5` 帧，覆盖 **`8192×4096` 8K**、`4320×2160`、`3840×1920`、`3413×1920`、`3200×1600`、`3024×1512`、`2880×1440`）。
      - **`6 / 6` 个 `10-bit Main 10` `hev1` 规格组代表（覆盖全库 `265` 部 10-bit 候选）**：全部 HTTP `206` + **`L1_FAIL` / `DECODE_ERROR` / `MEDIA_ERR_4`**。标签是优先验证的线索。两组文件不同，不能证明唯一原因、硬件解码路径或全部 265 部的结果。下一步仅用这 6 部的独立副本做同片对照，复用现有原片结果。
      - **边界声明**：本结果仅完成客观 L1+L2 证据采集；**主观听感/头显佩戴舒适度**仍需用户确认；**不得未经明确授权直接扩大 `repair-rules.mjs` 或启动 265 部 10-bit 批量改写**。
-   - **用户决定（待实现，关联 [#29](https://github.com/carllx/VREconder/issues/29)）**：家庭局域网隔离测试取消配对码，固定链接或二维码直达页面，点开始即可。无需等待生成、输入或续期。范围限本次选定的测试媒体与探测操作；不连带开放正式播放器、PC 管理、文件写入或生产记录。
+   - **免配对隔离测试入口已就绪（[#29](https://github.com/carllx/VREconder/issues/29)）**：`server.mjs` 新增默认关闭的 `allowPairingFreeProbe` 选项（仅在 HTTPS 且 `batchProbe=1` 且命中当前活跃探测样本时免 Cookie 放行 `/video`；`/api/videos`、`/api/media-root`、`/api/profiles/*` 等管理与数据接口仍严格 `401`；`test-pairing-free-probe-scope.mjs` **4/4 PASS**）。固定直达地址：`https://192.168.110.19:18445/compat-preflight?mode=batch`，保留 `WAITING_FOR_CLIENT`、点击开始、`claim` 后计时与断线恢复。
+   - **6 部 `10-bit hev1` 同片对照 `hvc1` 副本已全部生成并校验（不重编码、不改原片）**：
+     - `6 / 6` 均通过 `verifyNormalizedOutput`（含流级 MD5、包数、`moov_first`、`hvc1`，**全部 `delta = +8B`**；复用 `#2` 已有 `eval_04`）。已上线 `18445` 隔离服务（`WAITING_FOR_CLIENT (0/6)`）待用户一键完成同片对照 L1+L2 探测。
+   - **10 部已通过 `10-bit hvc1` 生产准入模拟清单（只读，未写入生产）**：`10 / 10` 实时指纹精确匹配且 L1+L2 证据完整（HTTP `206`、`rVFC`、`sustainedPlaySec >= 5.04s`、`seekRecovered: true`、`deviceEnv`），模拟结果 **`10 / 10` `ADMIT_DEVICE_PROBE_PASS_L2`**。
    - **已验证修复**：双重计时、`/claim` & `/report` 确认重试、`try/finally` 异常恢复、`test-batch-probe-wait-client.mjs`（5/5）、`test-batch-probe-manifest.mjs`（14/14）、`test-issue22-rule-consistency.mjs`（7/7）均已合入 `a3a9669`；其他服务（`8080/8443`、`18080/18443`、`18081/18444`）与原片全程未动。
 2. **并行补齐实际接入**。增量入库和内容身份模块已做隔离测试，受控服务尚未默认接入。验证真实 Controller 选目录、下载完成、下次刷新、重启、改名移动后历史与偏好连续性。未变文件复用缓存。重封装仍判新资产，先定显式关联和回滚，重编码与剪辑不自动继承。续播位置待验证。
 3. **主目录归位与恢复**。维护窗口另行授权。先核对启动依赖、证书、备份与恢复；停写后做一致性备份。优先在临时树干净且已保存时 detach 释放分支，保留回滚树至主目录复验成功。先提报 3–5 部匹配样本、跨盘备份空间及还原证据。真实替换、清理副本、删除工作树和合并各自按授权进行。不得整批放行。

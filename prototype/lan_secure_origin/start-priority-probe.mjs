@@ -204,7 +204,9 @@ export async function startPriorityProbeServer({
   defaultTimeoutMs = 60000,
   waitForClientStart = true,
   startTimeoutOnClaim = true,
-  clientDisconnectTimeoutMs = 15000
+  clientDisconnectTimeoutMs = 15000,
+  allowPairingFreeProbe = true,
+  authorizedRoots
 } = {}) {
   const isolatedDataDir = dataDir ? path.resolve(dataDir) : fs.mkdtempSync(path.join(os.tmpdir(), 'vreconder-priority-probe-'));
   fs.mkdirSync(isolatedDataDir, { recursive: true });
@@ -235,11 +237,12 @@ export async function startPriorityProbeServer({
     dataDir: isolatedDataDir,
     autoScan: false,
     disableHeartbeat: true,
+    allowPairingFreeProbe,
     quiet,
     pilot: {
       enabled: true,
       storageDir: isolatedDataDir,
-      authorizedRoots: [mediaRoot]
+      authorizedRoots: Array.isArray(authorizedRoots) && authorizedRoots.length > 0 ? authorizedRoots : [mediaRoot]
     }
   });
 
