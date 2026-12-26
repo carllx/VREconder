@@ -326,11 +326,15 @@ async function bootstrapApp() {
       applyQueueToPlayer(queueResult.items);
       const sel = await mediaController.selectVideo(queueResult.items[0].relPath);
       if (sel && sel.allowed === false) showError('当前视频暂不可直接播放（未通过兼容性准入），请在控制器切换下一部');
-    } else if (queueResult && queueResult.status === 401) {
-      showError('设备未授权（401），请通过可信配对入口重新连接');
+    } else if (queueResult && (queueResult.status === 401 || /401|unauthor/i.test(queueResult.error || ''))) {
+      showError('设备未配对授权（401），请先在电脑控制台生成配对二维码并扫码打开');
     } else {
-      await mediaController.loadVideoList();
-      if (!state.videoList || state.videoList.length === 0) showError('当前媒体库暂无可播放视频，请检查 Render 目录');
+      const listRes = await mediaController.loadVideoList();
+      if (listRes && listRes.status === 401) {
+        showError('设备未配对授权（401），请先在电脑控制台生成配对二维码并扫码打开');
+      } else if (!state.videoList || state.videoList.length === 0) {
+        showError('当前媒体库暂无可播放视频，请检查 Render 目录');
+      }
     }
   } else {
     await mediaController.loadVideoList();

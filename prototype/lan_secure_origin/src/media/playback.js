@@ -467,6 +467,9 @@ export class MediaController {
     try {
       state.firstFrameTimings.mediaListRequestAt = performance.now();
       const res = await fetch('/api/videos');
+      if (res.status === 401) {
+        return { ok: false, status: 401, error: 'Unauthorized' };
+      }
       const data = await res.json();
       state.firstFrameTimings.mediaListReadyAt = performance.now();
       if (data.videos && data.videos.length > 0) {
@@ -481,7 +484,9 @@ export class MediaController {
           });
         }
         this.selectVideo(data.videos[0].relPath);
+        return { ok: true, count: data.videos.length };
       }
+      return { ok: true, count: 0 };
     } catch (err) {
       console.warn('Fallback: Using default media item', err);
       this.selectVideo('4K/4096_2048_crf18_avc1-Kururugi Aoi - WAVR224.mp4');
