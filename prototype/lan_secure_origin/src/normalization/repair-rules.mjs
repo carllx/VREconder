@@ -254,6 +254,7 @@ export const CANDIDATE_REPAIR_RULES = [];
  * destructive in-place writes remain fail-closed pending explicit user authorization.
  */
 export const CANDIDATE_10BIT_VERIFIED_ENVELOPES = [
+  { bucketId: 'CAND_10BIT_2880x1440_60_1_MAIN10_L150_MOOV_FIRST', width: 2880, height: 1440, profile: 'Main 10', level: 150, bitDepth: 10, rFps: '60/1', avgFps: '60/1', moovLocation: 'moov_first', provenBy: 'Same-file A/B #1 (8eb4b1461d764b9a)' },
   { bucketId: 'CAND_10BIT_3024x1512_60_1_MAIN10_L153_MOOV_FIRST', width: 3024, height: 1512, profile: 'Main 10', level: 153, bitDepth: 10, rFps: '60/1', avgFps: '60/1', moovLocation: 'moov_first', provenBy: 'Same-file A/B #2 (fab4cd3fd8ee20e4)' },
   { bucketId: 'CAND_10BIT_4096x2048_60000_1001_MAIN10_L153_MOOV_FIRST', width: 4096, height: 2048, profile: 'Main 10', level: 153, bitDepth: 10, rFps: '60000/1001', avgFps: '60000/1001', moovLocation: 'moov_first', provenBy: 'Same-file A/B #3 (d1359ac920d51b56)' },
   { bucketId: 'CAND_10BIT_4320x2160_30_1_MAIN10_L180_MOOV_FIRST', width: 4320, height: 2160, profile: 'Main 10', level: 180, bitDepth: 10, rFps: '30/1', avgFps: '30/1', moovLocation: 'moov_first', provenBy: 'Same-file A/B #4 (fa4b18272622cafb)' },

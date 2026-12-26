@@ -78,12 +78,12 @@ assert.equal(findRepairCandidate(facts10, '.mp4'), null, 'Unpromoted 10-bit Main
 console.log('  [PASS] 3. Unpromoted 10-bit Main 10 remains fail-closed in repair-rules');
 
 // 3b. Every unpromoted 10-bit envelope in CANDIDATE_10BIT_VERIFIED_ENVELOPES stays strictly fail-closed for writes
-assert.equal(CANDIDATE_10BIT_VERIFIED_ENVELOPES.length, 5);
+assert.equal(CANDIDATE_10BIT_VERIFIED_ENVELOPES.length, 6);
 for (const env of CANDIDATE_10BIT_VERIFIED_ENVELOPES) {
   const f10 = makeHevcFacts({ width: env.width, height: env.height, bitDepth: 10, profile: env.profile, level: env.level, rFps: env.rFps, avgFps: env.avgFps, moovLocation: env.moovLocation });
   assert.equal(findRepairCandidate(f10, '.mp4'), null, `Unpromoted 10-bit envelope ${env.bucketId} must remain fail-closed`);
 }
-console.log('  [PASS] 3b. All 5 unpromoted 10-bit same-file A/B envelopes stay strictly fail-closed');
+console.log('  [PASS] 3b. All 6 unpromoted 10-bit same-file A/B envelopes stay strictly fail-closed');
 
 // 4. Uncertified 5400x2700 8-bit stays NEEDS_BUCKET_CERTIFICATION & fail-closed in repair-rules
 const facts5400 = makeHevcFacts({ width: 5400, height: 2700, bitDepth: 8, profile: 'Main', level: 180 });
