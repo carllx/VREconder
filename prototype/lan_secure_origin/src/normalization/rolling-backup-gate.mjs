@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { getMediaFingerprint } from './fingerprint.mjs';
 
 const ALLOWED_MEDIA_EXTS = new Set(['.mp4', '.mov', '.m4v', '.mkv', '.webm']);
 const PROTECTED_NAME_RE = /manifest|ledger|registry|cache|journal|cert|key|config|log/i;
@@ -92,9 +93,11 @@ export function evaluateRollingBackupRelease(req = {}) {
     }
   }
 
-  // Guard 3: Retained repaired file exists, is a regular file (not symlink), and is distinct from backup
+  // Guard 3: Retained repaired file exists, is a regular file (not symlink), distinct from backup,
+  // and its ACTUAL computed fingerprint matches manifest.newFp (never trust bare caller expectedNewFp!)
   let retStat = null;
   let retReal = null;
+  let actualRetainedFp = null;
   if (!retainedPath) {
     reasons.push('MISSING_RETAINED_PATH');
   } else {
@@ -109,6 +112,10 @@ export function evaluateRollingBackupRelease(req = {}) {
       }
       if (bakStat && retStat && bakStat.dev === retStat.dev && bakStat.ino === retStat.ino && bakStat.ino !== 0) {
         reasons.push('BACKUP_AND_RETAINED_SHARE_INODE');
+      }
+      if (!rl.isSymbolicLink() && rl.isFile() && rl.size > 0) {
+        actualRetainedFp = getMediaFingerprint(retainedPath)?.fingerprintId || null;
+        if (!actualRetainedFp) reasons.push('RETAINED_FINGERPRINT_UNREADABLE');
       }
     } catch {
       reasons.push('RETAINED_FILE_MISSING');
@@ -130,6 +137,7 @@ export function evaluateRollingBackupRelease(req = {}) {
         if (manifestEntry.status !== 'SWAPPED_OK') reasons.push('BACKUP_MANIFEST_STATUS_NOT_SWAPPED_OK');
         if (!req.expectedOrigFp || manifestEntry.origFp !== req.expectedOrigFp) reasons.push('ORIG_FINGERPRINT_MISMATCH');
         if (!req.expectedNewFp || manifestEntry.newFp !== req.expectedNewFp) reasons.push('NEW_FINGERPRINT_MISMATCH');
+        if (actualRetainedFp && manifestEntry.newFp !== actualRetainedFp) reasons.push('RETAINED_ACTUAL_FP_MISMATCH_MANIFEST');
         if (bakStat && Number(manifestEntry.backupBytes) !== bakStat.size) reasons.push('BACKUP_SIZE_MISMATCH_MANIFEST');
         if (retStat && Number.isFinite(Number(manifestEntry.backupBytes)) && retStat.size < Number(manifestEntry.backupBytes)) {
           reasons.push('RETAINED_SMALLER_THAN_ORIGINAL');
@@ -194,7 +202,8 @@ export function evaluateRollingBackupRelease(req = {}) {
     reasons: [...new Set(reasons)],
     backupPath,
     backupBytes: bakStat?.size || 0,
-    backupSha256: actualSha256
+    backupSha256: actualSha256,
+    actualRetainedFp
   };
 }
 

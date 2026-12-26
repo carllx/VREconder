@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { evaluateRollingBackupRelease, releaseRollingBackup } from './src/normalization/rolling-backup-gate.mjs';
+import { getMediaFingerprint } from './src/normalization/fingerprint.mjs';
 
 function sha256(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -24,10 +25,11 @@ const logPath = path.join(tmp, 'audit', 'rolling_delete.jsonl');
 
 fs.writeFileSync(backupPath, origData);
 fs.writeFileSync(retainedPath, repData);
+const realRetainedFp = getMediaFingerprint(retainedPath).fingerprintId;
 fs.writeFileSync(manifestPath, JSON.stringify({
   entries: [{
     origFp: 'aaaabbbbccccdddd',
-    newFp: '1111222233334444',
+    newFp: realRetainedFp,
     backupPath,
     backupBytes: origData.length,
     backupSha256: sha256(origData),
@@ -43,16 +45,16 @@ const baseReq = {
   manifestPath,
   forbiddenRoots: [prodRoot],
   expectedOrigFp: 'aaaabbbbccccdddd',
-  expectedNewFp: '1111222233334444',
+  expectedNewFp: realRetainedFp,
   nowMs,
   playbackEvidence: {
-    fingerprintId: '1111222233334444',
+    fingerprintId: realRetainedFp,
     probeVerdict: 'PASS_VIDEO',
     deviceContext: { l1Verdict: 'L1_PASS', l2Verdict: 'L2_PASS', seekRecovered: true },
     timestamp: '2026-12-26T14:00:00.000Z'
   },
   runtimeChecks: {
-    playerLoadedFingerprintId: '1111222233334444',
+    playerLoadedFingerprintId: realRetainedFp,
     requiresReencoding: false,
     packetsVerified: true,
     durationVerified: true,
@@ -129,5 +131,13 @@ const logRecords = fs.readFileSync(logPath, 'utf8').trim().split('\n').map(l => 
 assert.ok(logRecords.some(r => r.phase === 'DELETE_INTENT'));
 assert.ok(logRecords.some(r => r.phase === 'DELETE_COMMITTED' && r.freedBytes === origData.length));
 
+// 10. Swapped/wrong retained file fails even when caller passes matching expectedNewFp
+fs.writeFileSync(backupPath, origData);
+const wrongRetained = path.join(prodRoot, 'different_movie.mp4');
+fs.writeFileSync(wrongRetained, Buffer.from('completely-different-file-bytes-larger-than-original-1234567890'));
+const r10 = evaluateRollingBackupRelease({ ...baseReq, retainedPath: wrongRetained });
+assert.equal(r10.eligible, false);
+assert.ok(r10.reasons.includes('RETAINED_ACTUAL_FP_MISMATCH_MANIFEST'));
+
 fs.rmSync(tmp, { recursive: true, force: true });
-console.log('ALL 9/9 HARDENED ROLLING-BACKUP-GATE TESTS PASSED.');
+console.log('ALL 10/10 HARDENED ROLLING-BACKUP-GATE TESTS PASSED.');
