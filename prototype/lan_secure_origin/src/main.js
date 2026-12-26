@@ -321,11 +321,15 @@ async function bootstrapApp() {
       }
     });
     mountPilotDebugBar({ queueClient: pilotQueueClient, collector: watchCollector, videoElement: video, mediaController });
-    const queueResult = await pilotQueueClient.loadFrozenQueue({ mode: 'UNWATCHED_FIRST', seed: 1 });
+    const queueResult = await pilotQueueClient.loadFrozenQueue({ mode: 'BALANCED', seed: 1 });
     if (queueResult && queueResult.ok && Array.isArray(queueResult.items) && queueResult.items.length > 0) {
       applyQueueToPlayer(queueResult.items);
-      const sel = await mediaController.selectVideo(queueResult.items[0].relPath);
-      if (sel && sel.allowed === false) showError('当前视频暂不可直接播放（未通过兼容性准入），请在控制器切换下一部');
+      let started = false;
+      for (let qi = 0; qi < queueResult.items.length; qi++) {
+        const sel = await mediaController.selectVideo(queueResult.items[qi].relPath);
+        if (sel && sel.allowed !== false) { started = true; break; }
+      }
+      if (!started) showError('当前队列暂无已准入的可播放视频，请等待兼容性修复完成');
     } else if (queueResult && (queueResult.status === 401 || /401|unauthor/i.test(queueResult.error || ''))) {
       showError('设备未配对授权（401），请先在电脑控制台生成配对二维码并扫码打开');
     } else {

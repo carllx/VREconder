@@ -80,7 +80,7 @@ export class PilotQueueClient {
     this.baseUrl = typeof options.baseUrl === 'string' ? options.baseUrl.replace(/\/+$/, '') : '';
     this.defaultMode = typeof options.defaultMode === 'string' && options.defaultMode
       ? options.defaultMode
-      : 'UNWATCHED_FIRST';
+      : 'BALANCED';
     this.defaultSeed = Number.isFinite(options.defaultSeed) ? options.defaultSeed : 1;
 
     this.pilotEnabled = false;

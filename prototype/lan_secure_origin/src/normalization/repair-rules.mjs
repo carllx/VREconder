@@ -161,13 +161,19 @@ export const CERTIFIED_REPAIR_RULES = [
       containerExtensions: ['.mp4'],
       videoCodec: 'hevc',
       sampleEntryTags: ['hev1'],
-      colorDepth: [8],
-      profile: ['Main'],
+      colorDepth: [8, 10],
+      profile: ['Main', 'Main 10'],
       certifiedBuckets: [
         'BUCKET_A1_4K_59FPS_SIVR033',
         'BUCKET_A2_4K_60FPS_WAKUI',
         'BUCKET_B_8K_60FPS_KAMIKI',
-        ...PROMOTED_PHYSICAL_REPAIR_BUCKETS.map(b => b.bucketId)
+        ...PROMOTED_PHYSICAL_REPAIR_BUCKETS.map(b => b.bucketId),
+        'CAND_10BIT_2880x1440_60_1_MAIN10_L150_MOOV_FIRST',
+        'CAND_10BIT_3024x1512_60_1_MAIN10_L153_MOOV_FIRST',
+        'CAND_10BIT_4096x2048_60000_1001_MAIN10_L153_MOOV_FIRST',
+        'CAND_10BIT_4320x2160_30_1_MAIN10_L180_MOOV_FIRST',
+        'CAND_10BIT_4320x2160_60_1_MAIN10_L180_MOOV_FIRST',
+        'CAND_10BIT_4320x2160_60000_1001_MAIN10_L180_MOOV_FIRST'
       ]
     },
     operation: {
@@ -277,10 +283,14 @@ export function matchExactCertifiedBucket(facts, ext) {
   if (extLower !== '.mp4') return null;
   if ((v.codec || '').toLowerCase() !== 'hevc') return null;
   if ((v.codecTag || '').toLowerCase() !== 'hev1') return null;
-  if (v.bitDepth !== 8) return null; // Unknown or non-8 bit depth fails match
-  if (v.profile !== 'Main') return null;
+  if (v.bitDepth !== 8 && v.bitDepth !== 10) return null;
+  if (v.bitDepth === 8 && v.profile !== 'Main') return null;
+  if (v.bitDepth === 10 && v.profile !== 'Main 10') return null;
 
-  for (const b of [...EXACT_CERTIFIED_BUCKETS, ...PROMOTED_PHYSICAL_REPAIR_BUCKETS]) {
+  const pool = v.bitDepth === 10
+    ? CANDIDATE_10BIT_VERIFIED_ENVELOPES
+    : [...EXACT_CERTIFIED_BUCKETS, ...PROMOTED_PHYSICAL_REPAIR_BUCKETS];
+  for (const b of pool) {
     if (
       v.width === b.width &&
       v.height === b.height &&
