@@ -12,14 +12,14 @@
      - **`6 / 6` 个 `10-bit Main 10` `hev1` 规格组代表（覆盖全库 `265` 部 10-bit 候选）**：全部 HTTP `206` + **`L1_FAIL` / `DECODE_ERROR` / `MEDIA_ERR_4`**。标签是优先验证的线索。两组文件不同，不能证明唯一原因、硬件解码路径或全部 265 部的结果。下一步仅用这 6 部的独立副本做同片对照，复用现有原片结果。
      - **边界声明**：本结果仅完成客观 L1+L2 证据采集；**主观听感/头显佩戴舒适度**仍需用户确认；**不得未经明确授权直接扩大 `repair-rules.mjs` 或启动 265 部 10-bit 批量改写**。
    - **免配对隔离测试入口已就绪（[#29](https://github.com/carllx/VREconder/issues/29)）**：`server.mjs` 新增默认关闭的 `allowPairingFreeProbe` 选项（仅在 HTTPS 且 `batchProbe=1` 且命中当前活跃探测样本时免 Cookie 放行 `/video`；`/api/videos`、`/api/media-root`、`/api/profiles/*` 等管理与数据接口仍严格 `401`；`test-pairing-free-probe-scope.mjs` **4/4 PASS**）。固定直达地址：`https://192.168.110.19:18445/compat-preflight?mode=batch`，保留 `WAITING_FOR_CLIENT`、点击开始、`claim` 后计时与断线恢复。
-   - **6 部 `10-bit hev1` 同片对照 `hvc1` 副本真机实测完成（`18445` 免配对固定二维码一次性跑通，零 401、零卡顿、不重编码、不改原片）**：
-     - **`5 / 6` 从原片 `MEDIA_ERR_4` 转为 `HTTP 206 + L1_PASS + L2_PASS`**：
+   - **6 部 `10-bit hev1` 同片对照 `hvc1` 副本真机实测全部完成（`6 / 6` 通过，不重编码、不改原片）**：
+     - **`6 / 6` 从原片 `MEDIA_ERR_4` 转为 `HTTP 206 + L1_PASS + L2_PASS`**：
+       - `#1` (`2880×1440@60`, `8eb4b1461d764b9a`, `10s + 1` 重试单项复测): `sust=5.043s`, `rVFC +251`, `seek=true`, `postSeek +3`（原瞬时 `HTTP_RANGE_ERR` 为旧 `5s` 单次预检超时，非解码失败）
        - `#2` (`3024×1512`, `fab4cd3fd8ee20e4`): `sust=5.067s`, `rVFC +269`, `seek=true`, `postSeek +4`
        - `#3` (`4096×2048`, `d1359ac920d51b56`): `sust=5.023s`, `rVFC +266`, `seek=true`, `postSeek +1`
        - `#4` (`4320×2160@30`, `fa4b18272622cafb`): `sust=5.015s`, `rVFC +149`, `seek=true`, `postSeek +2`
        - `#5` (`4320×2160@60`, `7716eeaffda1e4ac`): `sust=5.094s`, `rVFC +265`, `seek=true`, `postSeek +1`
        - `#6` (`4320×2160@59.94`, `46ed4d98d2cfc99e`): `sust=5.011s`, `rVFC +253`, `seek=true`, `postSeek +4`
-     - **`1 / 6` (`#1`, `2880×1440@60`, `8eb4b1461d764b9a`)**：原 `HTTP_RANGE_ERR`（旧 `5s` 单次预检超时，**非解码失败**）。已将 `checkRangeStatus` 提升至 `10s` + 1 次自动重试并记录 `rangeAttempts`/`rangeError`；`18082/18445` 已免配对重启为仅 `#1` 单项复测（`WAITING_FOR_CLIENT (0/1)`）。
    - **批量恢复准备完成（未扩大正式写入权限、未修改原片）**：
      - 5 个已通过同片对照的 `10-bit Main 10` 桶已以只读常量 `CANDIDATE_10BIT_VERIFIED_ENVELOPES` 记录于 `repair-rules.mjs`（保持 fail-closed，`test-issue22-rule-consistency.mjs` **8/8 PASS**）。精确匹配 `1v+1a/ch=0/oth=0/moov_first` 候选共 **`259` 部 / `390.31 GiB`**（最大单文件 `5.51 GiB`，峰值临时 `6.62 GiB`）：`3024×1512@60` (6) / `4096×2048@59.94` (75) / `4320×2160@30` (5) / `4320×2160@60` (170) / `4320×2160@59.94` (3)。**仅 5 部已做同片对照，不得将 259 部推定为全部实测通过。**
      - **首批 5 部真实试点清单**（合计 **`7.42 GiB`**，均已通过同片 `hvc1` L1+L2 对照）：`6b1ec36dd354d547` (1.62G) / `0276ac179b31d44c` (1.10G) / `161fcda10e1dd9ca` (1.00G) / `001dee771d0a970e` (2.12G) / `539d668d29fc8c91` (1.58G)。磁盘实时余量：`E:` **`331.72 GiB`**（远超 `7.42 GiB` 跨盘 SHA-256 备份需求）、`G:` **`145.83 GiB`**（远超 `6.62 GiB` 峰值临时空间）。
