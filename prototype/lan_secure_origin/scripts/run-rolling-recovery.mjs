@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -7,39 +6,31 @@ import { getMediaFingerprint } from '../src/normalization/fingerprint.mjs';
 import { inspectMoovPlacement } from '../src/normalization/ffprobe-facts.mjs';
 import { findRepairCandidate } from '../src/normalization/repair-rules.mjs';
 import { DeviceProbeCache, hydrateDeviceProbeCacheFromRegistry } from '../src/preflight/device-probe-cache.mjs';
+import {
+  writeAtomicJson,
+  appendRegistryRecordStrict,
+  findMatchingRegistryEntry,
+  assertSufficientDiskSpace,
+  copyBackupNoOverwrite,
+  recoverPendingRollingTransaction
+} from '../src/normalization/rolling-tx-safety.mjs';
 
 const PRIORITY_FP = '5127977c776f2558';
 const EXCLUDED_UNCERTIFIED_8BIT = new Set(['b4cbd38c6de38555', 'e42f25c5e4f3be2c', 'fc91d7164a95ba6e']);
 const MAX_BATCH_BYTES = 100 * 1024 ** 3;
 
-export function writeAtomicJson(targetPath, obj) {
-  const tmp = `${targetPath}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
-  fs.renameSync(tmp, targetPath);
-}
+export {
+  writeAtomicJson,
+  appendRegistryRecordStrict,
+  findMatchingRegistryEntry,
+  assertSufficientDiskSpace,
+  copyBackupNoOverwrite,
+  recoverPendingRollingTransaction
+};
 
 /**
- * Append-only strict JSONL writer (O_APPEND + fsync).
- * Never reads-then-rewrites the whole registry, preventing lost concurrent writes & truncation.
- */
-export function appendRegistryRecordStrict(registryPath, record) {
-  fs.mkdirSync(path.dirname(registryPath), { recursive: true });
-  const fd = fs.openSync(registryPath, 'a');
-  try {
-    fs.writeSync(fd, JSON.stringify(record) + '\n', null, 'utf8');
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-/**
- * Two-phase transactional swap with playback-safe commit ordering:
- * - Phase A (reversible): rename orig -> oldOnG, rename tmpOut -> orig, verify size/fp,
- *   append registry record (O_APPEND + fsync), persist manifest SWAPPED_OK.
- *   Any failure in Phase A restores oldOnG -> orig without ever losing the only copy.
- * - Phase B (post-commit cleanup): unlink oldOnG ONLY after Phase A commits.
- *   If unlink fails, keep committed new file and report cleanupWarning (never roll back!).
+ * Two-phase transactional swap backed by persisted tx_journal.json.
+ * Idempotent when registry append already succeeded before a manifest write crash.
  */
 export function commitVerifiedSwapWithAppendOnlyRegistry({
   origPath,
@@ -47,22 +38,43 @@ export function commitVerifiedSwapWithAppendOnlyRegistry({
   expectedOutBytes,
   registryPath,
   manifestPath,
+  txJournalPath,
   manifest,
   entry,
   registryRecord,
   appendRegistryFn = appendRegistryRecordStrict,
   writeManifestFn = writeAtomicJson,
+  writeTxFn = writeAtomicJson,
   unlinkFn = fs.unlinkSync,
   fingerprintFn = getMediaFingerprint
 }) {
   const oldOnG = `${origPath}.vreconder_roll_old`;
+  const tx = {
+    phase: 'READY_TO_SWAP',
+    origFp: entry.origFp,
+    origPath,
+    oldOnG,
+    tmpOut,
+    backupSha256: entry.backupSha256,
+    newFp: null,
+    updatedAt: new Date().toISOString()
+  };
+  const setTxPhase = (phase, extra = {}) => {
+    const nextTx = { ...tx, ...extra, phase, updatedAt: new Date().toISOString() };
+    if (txJournalPath) writeTxFn(txJournalPath, nextTx);
+    Object.assign(tx, nextTx);
+  };
+
   let movedOrig = false;
   let movedNew = false;
+  let registryAppended = false;
   let committed = false;
 
   try {
+    setTxPhase('READY_TO_SWAP');
     fs.renameSync(origPath, oldOnG);
     movedOrig = true;
+    setTxPhase('ORIG_MOVED');
 
     fs.renameSync(tmpOut, origPath);
     movedNew = true;
@@ -71,20 +83,32 @@ export function commitVerifiedSwapWithAppendOnlyRegistry({
     if (!postFp || fs.statSync(origPath).size !== expectedOutBytes) {
       throw new Error('POST_SWAP_SANITY_CHECK_FAILED');
     }
+    // Persist newFp BEFORE appending to registry so crash recovery always knows newFp!
+    setTxPhase('NEW_MOVED', { newFp: postFp.fingerprintId });
 
     const fullRec = { ...registryRecord, fingerprintId: postFp.fingerprintId };
-    appendRegistryFn(registryPath, fullRec);
+    const alreadyInReg = findMatchingRegistryEntry(registryPath, {
+      replacesFingerprintId: entry.origFp,
+      fingerprintId: postFp.fingerprintId,
+      backupSha256: entry.backupSha256
+    });
+    if (!alreadyInReg) {
+      appendRegistryFn(registryPath, fullRec);
+    }
+    registryAppended = true;
+    setTxPhase('REGISTRY_APPENDED', { newFp: postFp.fingerprintId });
 
     entry.status = 'SWAPPED_OK';
     entry.newFp = postFp.fingerprintId;
     entry.committedAt = new Date().toISOString();
     writeManifestFn(manifestPath, manifest);
     committed = true;
+    setTxPhase('SWAPPED_OK', { newFp: postFp.fingerprintId });
   } catch (err) {
-    // Only roll back BEFORE commit, and ONLY if oldOnG actually exists so we never delete the sole copy!
-    if (!committed) {
+    // Only roll back if registry was NOT yet appended and commit did NOT finish!
+    if (!committed && !registryAppended) {
       if (movedNew && movedOrig && fs.existsSync(oldOnG)) {
-        if (fs.existsSync(origPath)) fs.unlinkSync(origPath);
+        if (fs.existsSync(origPath)) unlinkFn(origPath);
         fs.renameSync(oldOnG, origPath);
       } else if (movedOrig && !movedNew && fs.existsSync(oldOnG) && !fs.existsSync(origPath)) {
         fs.renameSync(oldOnG, origPath);
@@ -92,18 +116,21 @@ export function commitVerifiedSwapWithAppendOnlyRegistry({
       entry.status = 'ROLLED_BACK';
       entry.error = err.message;
       try { writeManifestFn(manifestPath, manifest); } catch {}
+      try { setTxPhase('ROLLED_BACK', { error: err.message }); } catch {}
     }
     throw err;
   }
 
-  // Phase B: post-commit cleanup — NEVER roll back or delete origPath if unlink fails
   let cleanupWarning = null;
   if (fs.existsSync(oldOnG)) {
     try {
       unlinkFn(oldOnG);
+      setTxPhase('CLEANED_UP');
     } catch (err) {
       cleanupWarning = err.message;
     }
+  } else {
+    setTxPhase('CLEANED_UP');
   }
   return { newFp: entry.newFp, committed: true, cleanupWarning };
 }
@@ -114,7 +141,7 @@ export function shouldYieldForPlayback({ liveClientLogPath, maxActiveAgeMs = 150
   }
   if (liveClientLogPath && fs.existsSync(liveClientLogPath)) {
     const ageMs = Date.now() - fs.statSync(liveClientLogPath).mtimeMs;
-    if (ageMs >= 0 && ageMs <= maxActiveAgeMs) {
+    if (ageMs <= maxActiveAgeMs) {
       return { yield: true, reason: `ACTIVE_PLAYBACK_RECENT_${Math.round(ageMs / 1000)}S` };
     }
   }
@@ -131,31 +158,6 @@ function parseArgs(argv) {
   }
   return out;
 }
-
-const sha256File = (p) => new Promise((res, rej) => {
-  const h = crypto.createHash('sha256');
-  fs.createReadStream(p, { highWaterMark: 1024 * 1024 }).on('data', c => h.update(c)).on('end', () => res(h.digest('hex'))).on('error', rej);
-});
-
-const copyAndVerify = (src, dst) => new Promise((res, rej) => {
-  const sh = crypto.createHash('sha256');
-  const sz = fs.statSync(src).size;
-  const rs = fs.createReadStream(src, { highWaterMark: 1024 * 1024 });
-  const ws = fs.createWriteStream(dst);
-  rs.on('data', c => sh.update(c));
-  rs.on('error', rej);
-  ws.on('error', rej);
-  ws.on('finish', async () => {
-    try {
-      const exp = sh.digest('hex');
-      if (fs.statSync(dst).size !== sz) throw new Error('Backup size mismatch');
-      const act = await sha256File(dst);
-      if (act !== exp) throw new Error('Backup SHA-256 mismatch');
-      res({ sha256: act, bytes: sz });
-    } catch (e) { rej(e); }
-  });
-  rs.pipe(ws);
-});
 
 function probePackets(filePath) {
   const raw = execFileSync('ffprobe', [
@@ -186,13 +188,20 @@ async function main() {
   const dryRun = Boolean(args['dry-run']);
   const pauseFlagPath = path.join(backupRoot, 'PAUSE_ROLLING');
   const liveClientLogPath = path.join(dataDir, 'live_client.log');
-
-  const factsRaw = JSON.parse(fs.readFileSync(path.join(dataDir, 'media_health_facts_cache.json'), 'utf8'));
-  const entries = factsRaw.entries || factsRaw;
   const prodRegPath = path.join(dataDir, 'media_health_registry.jsonl');
   const prodCachePath = path.join(dataDir, 'device_probe_cache.json');
   const manifestPath = path.join(backupRoot, 'backup_manifest.json');
+  const txJournalPath = path.join(backupRoot, 'tx_journal.json');
   const progressPath = path.join(backupRoot, 'rolling_progress.json');
+
+  // Always recover any interrupted transaction BEFORE scanning or mutating!
+  const recov = dryRun
+    ? { recovered: false, action: 'DRY_RUN_SKIP_RECOVERY' }
+    : recoverPendingRollingTransaction({ txJournalPath, manifestPath, registryPath: prodRegPath });
+  if (recov.recovered) console.log('[RECOVERED]', JSON.stringify(recov));
+
+  const factsRaw = JSON.parse(fs.readFileSync(path.join(dataDir, 'media_health_facts_cache.json'), 'utf8'));
+  const entries = factsRaw.entries || factsRaw;
   const manifest = fs.existsSync(manifestPath)
     ? JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
     : { createdAt: new Date().toISOString(), mode, backupDir: backupRoot, entries: [] };
@@ -275,7 +284,11 @@ async function main() {
     const origP = probePackets(origPath);
     if (origP.vCnt !== 1 || origP.aCnt !== 1 || origP.othCnt !== 0 || origP.chCnt !== 0 || origP.tag !== 'hev1') { failCount++; continue; }
 
-    const bak = await copyAndVerify(origPath, bakPath);
+    // Pre-check disk space before backup & remux
+    assertSufficientDiskSpace(backupRoot, origP.size + 512 * 1024 ** 2, 'backupDrive');
+    assertSufficientDiskSpace(tempDir, Math.ceil(origP.size * 1.2) + 512 * 1024 ** 2, 'tempDrive');
+
+    const bak = await copyBackupNoOverwrite(origPath, bakPath);
     if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
     execFileSync('ffmpeg', [
       '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
@@ -294,15 +307,16 @@ async function main() {
 
     const entry = {
       origFp, origPath, backupPath: bakPath, backupBytes: bak.bytes, backupSha256: bak.sha256,
-      deltaBytes: outP.size - origP.size, videoPackets: outP.vPkt, audioPackets: outP.aPkt,
-      moovLocation: moovLoc, group: it.group, status: 'READY_TO_SWAP', timestamp: new Date().toISOString()
+      backupReused: bak.reused, deltaBytes: outP.size - origP.size,
+      videoPackets: outP.vPkt, audioPackets: outP.aPkt, moovLocation: moovLoc,
+      group: it.group, status: 'READY_TO_SWAP', timestamp: new Date().toISOString()
     };
     manifest.entries.push(entry);
     writeAtomicJson(manifestPath, manifest);
 
     const swapRes = commitVerifiedSwapWithAppendOnlyRegistry({
       origPath, tmpOut, expectedOutBytes: outP.size,
-      registryPath: prodRegPath, manifestPath, manifest, entry,
+      registryPath: prodRegPath, manifestPath, txJournalPath, manifest, entry,
       registryRecord: {
         replacesFingerprintId: origFp, backupPath: bakPath, backupSha256: bak.sha256,
         filePath: origPath, probeVerdict: 'PENDING_DEVICE_VERIFY',
@@ -312,7 +326,7 @@ async function main() {
     });
     okCount++;
     processedBytes += origP.size;
-    console.log(`[${i + 1}/${batch.length}] OK ${origFp}->${swapRes.newFp}${swapRes.cleanupWarning ? ' (old-cleanup-warn)' : ''}`);
+    console.log(`[${i + 1}/${batch.length}] OK ${origFp}->${swapRes.newFp}${bak.reused ? ' (bak-reused)' : ''}${swapRes.cleanupWarning ? ' (old-cleanup-warn)' : ''}`);
     writeAtomicJson(progressPath, {
       mode, okCount, failCount, total: batch.length,
       processedGiB: +(processedBytes / 1024 ** 3).toFixed(2),
