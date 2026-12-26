@@ -104,16 +104,11 @@ function toFiniteOrNull(val) {
 
 function extractDecodeMetrics(rawResult) {
   if (!rawResult || typeof rawResult !== 'object') return null;
-  const videoWidth = toFiniteOrNull(rawResult.videoWidth);
-  const videoHeight = toFiniteOrNull(rawResult.videoHeight);
-  const rVFC = toFiniteOrNull(rawResult.rVFC ?? rawResult.rvfcFrameCount);
-  const currentTime = toFiniteOrNull(rawResult.currentTime ?? rawResult.currentTimeSec);
-  const readyState = toFiniteOrNull(rawResult.readyState);
-  const durationSec = toFiniteOrNull(rawResult.durationSec);
+  const videoWidth = toFiniteOrNull(rawResult.videoWidth), videoHeight = toFiniteOrNull(rawResult.videoHeight);
+  const rVFC = toFiniteOrNull(rawResult.rVFC ?? rawResult.rvfcFrameCount), currentTime = toFiniteOrNull(rawResult.currentTime ?? rawResult.currentTimeSec);
+  const readyState = toFiniteOrNull(rawResult.readyState), durationSec = toFiniteOrNull(rawResult.durationSec);
   const metadataLoaded = typeof rawResult.metadataLoaded === 'boolean' ? rawResult.metadataLoaded : null;
-  if (videoWidth === null && videoHeight === null && rVFC === null && currentTime === null && readyState === null) {
-    return null;
-  }
+  if (videoWidth === null && videoHeight === null && rVFC === null && currentTime === null && readyState === null) return null;
   return { videoWidth, videoHeight, rVFC, currentTime, readyState, durationSec, metadataLoaded };
 }
 
@@ -123,11 +118,22 @@ function sanitizeDeviceEnv(rawEnv) {
   const platform = rawEnv.platform ? String(rawEnv.platform).slice(0, 80) : null;
   const os = rawEnv.os ? String(rawEnv.os).slice(0, 80) : null;
   const osVersion = rawEnv.osVersion ? String(rawEnv.osVersion).slice(0, 40) : null;
-  if (!userAgent && !platform && !os && !osVersion) return null;
-  return { userAgent, platform, os, osVersion };
+  return (!userAgent && !platform && !os && !osVersion) ? null : { userAgent, platform, os, osVersion };
+}
+
+function extractL2Fields(raw = null) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    l1Verdict: src.l1Verdict ? String(src.l1Verdict) : null, l2Verdict: src.l2Verdict ? String(src.l2Verdict) : null,
+    sustainedPlaySec: toFiniteOrNull(src.sustainedPlaySec),
+    seekRecovered: typeof src.seekRecovered === 'boolean' ? src.seekRecovered : null,
+    seekTargetSec: toFiniteOrNull(src.seekTargetSec), seekLandedSec: toFiniteOrNull(src.seekLandedSec),
+    postSeekRvfcDelta: toFiniteOrNull(src.postSeekRvfcDelta)
+  };
 }
 
 function normalizeOutcome(rawResult, error, entry = null) {
+  const defaultFp = entry?.fingerprintId || null;
   if (error) {
     const failureCategory = classifyProbeFailure(null, error);
     const isTimeout = failureCategory === FAILURE_CATEGORIES.TIMEOUT;
@@ -135,39 +141,23 @@ function normalizeOutcome(rawResult, error, entry = null) {
     return {
       verdict: isTimeout ? PROBE_OUTCOMES.TIMEOUT : PROBE_OUTCOMES.FAIL,
       rawVerdict: error.rawVerdict ? String(error.rawVerdict) : (isTimeout ? 'TIMEOUT' : 'FAIL'),
-      failureCategory,
-      errorCode,
-      mediaErrorCode: /^MEDIA_ERR_/i.test(errorCode) ? errorCode.toUpperCase() : null,
+      failureCategory, errorCode, mediaErrorCode: /^MEDIA_ERR_/i.test(errorCode) ? errorCode.toUpperCase() : null,
       errorMessage: error.message ? String(error.message) : 'Probe failed',
-      fingerprintId: entry?.fingerprintId || null,
-      decode: null,
-      sustainedPlaySec: null,
-      seekRecovered: null,
-      deviceEnv: null
+      fingerprintId: defaultFp, decode: null, ...extractL2Fields(null), deviceEnv: null
     };
   }
   if (rawResult && typeof rawResult === 'object') {
-    const rawVerdict = String(
-      rawResult.verdict || (rawResult.passed === true ? PROBE_OUTCOMES.PASS_VIDEO : PROBE_OUTCOMES.FAIL)
-    ).trim().toUpperCase();
+    const rawVerdict = String(rawResult.verdict || (rawResult.passed === true ? PROBE_OUTCOMES.PASS_VIDEO : PROBE_OUTCOMES.FAIL)).trim().toUpperCase();
     const isTimeout = rawVerdict === PROBE_OUTCOMES.TIMEOUT || rawResult.timedOut === true;
     const isPass = !isTimeout && (PASS_VERDICTS.has(rawVerdict) || rawResult.passed === true);
     const errorCode = rawResult.errorCode ? String(rawResult.errorCode) : (isTimeout ? 'PROBE_TIMEOUT' : null);
-    const mediaErrorCode = rawResult.mediaErrorCode
-      ? String(rawResult.mediaErrorCode)
-      : (errorCode && /^MEDIA_ERR_/i.test(errorCode) ? errorCode.toUpperCase() : null);
+    const mediaErrorCode = rawResult.mediaErrorCode ? String(rawResult.mediaErrorCode) : (errorCode && /^MEDIA_ERR_/i.test(errorCode) ? errorCode.toUpperCase() : null);
     return {
       verdict: isTimeout ? PROBE_OUTCOMES.TIMEOUT : (isPass ? PROBE_OUTCOMES.PASS_VIDEO : PROBE_OUTCOMES.FAIL),
-      rawVerdict,
-      failureCategory: isPass ? null : classifyProbeFailure(rawResult, null),
-      errorCode,
-      mediaErrorCode,
+      rawVerdict, failureCategory: isPass ? null : classifyProbeFailure(rawResult, null), errorCode, mediaErrorCode,
       errorMessage: rawResult.errorMessage ? String(rawResult.errorMessage) : (rawResult.reason ? String(rawResult.reason) : null),
-      fingerprintId: rawResult.fingerprintId ? String(rawResult.fingerprintId) : (entry?.fingerprintId || null),
-      decode: extractDecodeMetrics(rawResult),
-      sustainedPlaySec: toFiniteOrNull(rawResult.sustainedPlaySec),
-      seekRecovered: typeof rawResult.seekRecovered === 'boolean' ? rawResult.seekRecovered : null,
-      deviceEnv: sanitizeDeviceEnv(rawResult.deviceEnv)
+      fingerprintId: rawResult.fingerprintId ? String(rawResult.fingerprintId) : defaultFp,
+      decode: extractDecodeMetrics(rawResult), ...extractL2Fields(rawResult), deviceEnv: sanitizeDeviceEnv(rawResult.deviceEnv)
     };
   }
   const passed = rawResult === true;
@@ -175,14 +165,8 @@ function normalizeOutcome(rawResult, error, entry = null) {
     verdict: passed ? PROBE_OUTCOMES.PASS_VIDEO : PROBE_OUTCOMES.FAIL,
     rawVerdict: passed ? PROBE_OUTCOMES.PASS_VIDEO : PROBE_OUTCOMES.FAIL,
     failureCategory: passed ? null : FAILURE_CATEGORIES.UNKNOWN,
-    errorCode: passed ? null : 'PROBE_FAILED',
-    mediaErrorCode: null,
-    errorMessage: null,
-    fingerprintId: entry?.fingerprintId || null,
-    decode: null,
-    sustainedPlaySec: null,
-    seekRecovered: null,
-    deviceEnv: null
+    errorCode: passed ? null : 'PROBE_FAILED', mediaErrorCode: null, errorMessage: null,
+    fingerprintId: defaultFp, decode: null, ...extractL2Fields(null), deviceEnv: null
   };
 }
 
@@ -400,8 +384,13 @@ export function createBatchProbeRunner({
         mediaErrorCode: outcome.mediaErrorCode,
         errorMessage: outcome.errorMessage,
         decode: outcome.decode,
+        l1Verdict: outcome.l1Verdict,
+        l2Verdict: outcome.l2Verdict,
         sustainedPlaySec: outcome.sustainedPlaySec,
         seekRecovered: outcome.seekRecovered,
+        seekTargetSec: outcome.seekTargetSec,
+        seekLandedSec: outcome.seekLandedSec,
+        postSeekRvfcDelta: outcome.postSeekRvfcDelta,
         deviceEnv: outcome.deviceEnv,
         timeoutMs,
         durationMs: Date.now() - startedMs,
@@ -513,7 +502,8 @@ export function createRemoteBatchProbeSession({
   const runner = createBatchProbeRunner({
     items: pendingItems, maxSamples, manifestId,
     defaultTimeoutMs: timeoutMs || DEFAULT_PROBE_TIMEOUT_MS,
-    persistPath: registryBaseDir ? path.join(registryBaseDir, 'batch_probe_checkpoint.json') : null,
+    resumeFromCheckpoint: true,
+    persistPath: registryBaseDir ? path.join(registryBaseDir, `${manifestId || 'batch_probe'}_checkpoint.json`) : null,
     probeSample: (entry, { signal }) => new Promise((resolve, reject) => {
       const meta = metaById.get(entry.id) || {};
       const onAbort = () => {
@@ -552,5 +542,55 @@ export function createRemoteBatchProbeSession({
       target.resolve(outcome);
       return { ok: true, sampleInfo: target.sampleInfo };
     }
+  };
+}
+
+/** Auto-advances through multiple bounded batches (e.g., 16 = 2x8) in a single start() when checkpointed. */
+export function createMultiBatchProbeSession({
+  batches = [],
+  manifestIdPrefix = 'priority_probe',
+  registryBaseDir,
+  probeSample,
+  defaultTimeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
+  resumeFromCheckpoint = true
+} = {}) {
+  const validBatches = batches.filter((b) => Array.isArray(b) && b.length > 0);
+  const totalSamples = validBatches.reduce((sum, b) => sum + b.length, 0);
+  const allResults = [];
+  let currentBatchIndex = 0;
+  let status = 'IDLE';
+  let activeRunner = null;
+  let startPromise = null;
+
+  const executeAll = async () => {
+    status = 'RUNNING';
+    for (let idx = 0; idx < validBatches.length; idx += 1) {
+      currentBatchIndex = idx;
+      const mId = `${manifestIdPrefix}_b${idx + 1}`;
+      const persistPath = registryBaseDir ? path.join(registryBaseDir, `${mId}_checkpoint.json`) : null;
+      activeRunner = createBatchProbeRunner({
+        items: validBatches[idx], maxSamples: 8, manifestId: mId,
+        defaultTimeoutMs, persistPath, resumeFromCheckpoint, probeSample
+      });
+      const done = await activeRunner.start();
+      allResults.push(...done.results);
+    }
+    status = 'COMPLETED';
+    activeRunner = null;
+    return {
+      status, totalBatches: validBatches.length, totalSamples,
+      completedSamples: allResults.length, results: allResults.slice(),
+      summary: summarizeBatchProbeResults(allResults)
+    };
+  };
+
+  return {
+    start() { return startPromise || (startPromise = executeAll()); },
+    pause: () => (activeRunner ? activeRunner.pause() : false),
+    resume: () => (activeRunner ? activeRunner.resume() : false),
+    getState: () => ({
+      status, currentBatchIndex, totalBatches: validBatches.length,
+      totalSamples, completedSamples: allResults.length, results: allResults.slice()
+    })
   };
 }

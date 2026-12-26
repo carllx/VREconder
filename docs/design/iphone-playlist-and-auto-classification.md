@@ -1,73 +1,114 @@
-# Design Task: iPhone Playlist & Viewing-Behavior Auto-Classification
+# 设计基线：iPhone 播放列表、智能播放与自动分类
 
-> **Status**: Open design task (next phase) — **NOT approved for implementation**.
-> **Scope boundary**: No UI implementation is performed in this round, and **no design choices in Section 3 are frozen**.
+> **状态**：设计对账文档（**未授权实施**）。
+> **边界**：本轮仅对齐需求与既有契约，不修改播放器 UI、兼容规则或数据库 Schema；**第 3 节全部「待设计问题」均未冻结 UI、算法权重或元数据来源**。
 
----
+## 0. 已核对的权威来源（Read-Only）
 
-## 1. Purpose & Non-Goals
-
-Define the product and UX architecture for browsing, grouping, and automatically classifying VR media on **iPhone Safari** based on viewing behavior, while preserving compatibility safety and existing library/queue semantics.
-
-**Non-goals for this round:**
-- No changes to the current VR Web Player UI or controller pilot panel.
-- No automatic reclassification of media compatibility buckets or `repair-rules.mjs` promotions.
-- No silent migration or overwriting of existing watch-history, preference, or probe-registry schemas.
-
----
-
-## 2. Inherited Decisions & Existing Contracts
-
-Any future design **must** inherit the following already-implemented foundations rather than duplicating or bypassing them:
-
-| Area | Existing Contract / Decision | Primary Reference |
+| 来源 | 状态 | 本轮核对范围与结论定位 |
 | :--- | :--- | :--- |
-| **Preferences** | Explicit user signals for **favorites** (`isFavorite`) and **disliked** items, with conflict tracking when records disagree. | `prototype/lan_secure_origin/src/controls/controller-pilot-panel.js` |
-| **Watch History Ledger** | Three-state status: **`UNKNOWN`**, **`CONFIRMED_ZERO`**, and **`PLAYED`**, alongside `totalWatchSeconds` and confirmed effective play count. Never collapse `UNKNOWN` into `CONFIRMED_ZERO`. | `src/catalog/catalog-snapshot-provider.mjs`, `src/queue/playback-queue-policy.mjs` |
-| **Balanced Recommendation** | Disjoint bucket ordering (e.g., `C_CONFIRMED_ZERO` separated from played/unknown items); favorites ordered primarily by confirmed effective play count ascending. | `src/queue/playback-queue-policy.mjs` |
-| **Frozen Queue** | Active playback sessions operate on an immutable in-session queue snapshot (`frozenQueue`) so background scans or live updates never reshuffle `Prev`/`Next` mid-session. | `src/media/pilot-queue-client.js` |
-| **Identity Separation** | **Device/file identity** (`fingerprintId`: canonical path + `size` + `mtimeMs`) is strictly separate from **`logicalMediaKey`**. `logicalMediaKey` stays `null` (`UNRESOLVED`) unless explicitly resolved and verified; never infer it from filename alone. | `src/catalog/catalog-snapshot-provider.mjs`, `src/catalog/stash-graphql-mapper.mjs` |
-| **Compatibility Levels 1–4** | Strictly separate verification levels — **Level 1**: First-Frame Decode (`PASS_VIDEO`), **Level 2**: Sustained Playback, **Level 3**: Full VR Experience, **Level 4**: Authorized Batch Normalization. Never conflate a Level 1 pass with Level 2/3 acceptance or Level 4 rewrite permission. | [docs/media-compatibility-kb.md](../media-compatibility-kb.md) |
-| **Transactional Normalization** | Single authoritative physical copy per Logical Media via crash-safe journaled in-place replace; original file retained until post-output checks pass. | [ADR-0001](../adr/0001-transactional-media-normalization.md) |
+| **Issue #18** | `OPEN` | 已读取；保留用户可读文件名、逻辑 `Video` 与物理 `FileAsset` 分离、VR Mapping 分层 |
+| **Issue #30** | `OPEN` | 已读取；稳定逻辑媒体身份契约（`mediaProfileId` 与物理指纹关系）仍待裁定 |
+| **Issue #33** | `OPEN` | 已读取；元数据 provider 覆盖率与字段级来源追踪实验（未定生产单一来源） |
+| **Issue #34** | `OPEN` | 已读取（含 2026-10-31 Owner 确认决策与最新统计口径更正评论） |
+| **Issue #35** | `OPEN` | 已读取；Ticket 34.1 纯队列策略分支 `d7fe20fa` 代码审查 PASS（**未合并 `master`**） |
+| **Issue #36** | `OPEN` | 已读取；Ticket 34.2 只读快照适配分支 `bcedafaa` 代码审查 PASS（**未合并 `master`**） |
+| **仓库契约** | 已核对 | `CONTEXT.md`、`HANDOFF.md`、[media-compatibility-kb.md](../media-compatibility-kb.md)、[ADR-0001](../adr/0001-transactional-media-normalization.md) |
 
 ---
 
-## 3. Open Design Questions (Not Yet Frozen)
+## 1. 既有决定（Authoritative Existing Decisions）
 
-### 3.1 Playlist Groupings
-- Which top-level views belong on iPhone Safari (e.g., *Favorites*, *Balanced Queue*, *Never Played (`CONFIRMED_ZERO`)*, *Unverified History (`UNKNOWN`)*, *Recently Played*, *Needs Probe / Blocked*)?
-- How should **dynamic smart playlists** interact with **user-curated playlists** (if any)?
-- Should `disliked` items be strictly hidden from recommendation queues, placed in a separate collapsed bucket, or surfaced only via explicit filter?
-- How should items with `IDENTITY_STATUS.UNRESOLVED` (`logicalMediaKey === null`) appear when merged views cannot guarantee deduplication?
-- When should a refreshed playlist snapshot replace the active `frozenQueue` (explicit user tap vs. end-of-queue vs. new session)?
+以下决定已在 Issue #34 及相关 issue / 仓库契约中确认，后续设计**必须继承**，不得重复造轮子或绕过：
 
-### 3.2 Auto-Classification Triggers (Viewing Behavior)
-- What thresholds distinguish an accidental open/probe from **`PLAYED`** (e.g., minimum sustained playback seconds, watch ratio, or non-probe session flag) so automated compatibility probes never pollute watch history?
-- What signals (if any) justify **soft** auto-tagging (e.g., *Frequently Revisited*, *Long-Session Candidate*, *Quick Skip*) versus requiring **explicit user confirmation**?
-- Invariant to preserve: should viewing behavior **never** auto-set `disliked`, **never** delete/hide media irreversibly, and **never** alter compatibility admission status?
-- How should cooldown/hysteresis and undo work when a user changes their mind or replays a segment?
-- What data stays strictly local on the LAN host vs. per-device session state?
+### 1.1 产品与偏好语义（Issue #34 Owner 已确认，2026-10-31）
+- **单人产品，取消独立「点赞」**：头显内偏好操作仅保留 **「收藏」(`isFavorite`)** 与 **「不喜欢」(`isDisliked`)**。
+- **虚拟收藏列表**：收藏不移动原文件、不创建副本、不修改目录结构；**「我的收藏」默认仅以确证有效播放次数 (`effectivePlayCount`) 升序为主排序键**，累计观看时长 (`totalWatchSeconds`) 不参与该主排序。
+- **「不喜欢」语义**：持续从所有自动推荐/自动播放候选中排除，直到用户主动撤销恢复（PC / 手动搜索仍可访问）；同步进入 PC 端待复核列表，但**绝不等同于删除授权**。低播放次数、跳过或播放失败不得自动写入「不喜欢」。
+- **默认全库策略为「均衡推荐」(`BALANCED`)**：混合未看、低频、长期未看及适量已收藏内容（权重与比例未冻结）。
+- **偏好与资产处置彻底分离**：是否收藏/不喜欢/播放过均不构成删除或覆盖权限；头显端绝不执行删除、移动、覆盖；PC 处置必须经人工确认并重新核验目标身份。
 
-### 3.3 Watch-History & Probe Rebind After In-Place Normalization
-- In-place normalization (e.g., `hev1 -> hvc1` + `+faststart`) changes physical `size` and `mtimeMs`, producing a new `fingerprintId` even though it is the same Logical Media.
-- **History / preferences rebind**: How should `PLAYED` / `CONFIRMED_ZERO` / `UNKNOWN`, `totalWatchSeconds`, favorites, and disliked survive normalization when `logicalMediaKey` is `UNRESOLVED`?
-  - Candidate options to evaluate: (a) journal-backed lineage edge (`oldFingerprintId -> newFingerprintId`), (b) requiring resolved `logicalMediaKey` before rebind, (c) explicit reconciliation report for ambiguous cases.
-- **Compatibility evidence rebind**: After physical bytes change, old `DeviceProbeCache` (`fingerprintId`-keyed) entries should **not** blindly carry forward without explicit post-normalization verification policy (avoid claiming Level 2/3 acceptance on a newly rewritten container).
-- How are rollback/recovery cases handled if a normalization run stops in `CLEANUP_PENDING` or `RECOVERY_REQUIRED`?
+### 1.2 观看历史、队列构建与多根边界（Issue #34 / #35 / #36）
+- **三态观看历史**：严格区分 `CONFIRMED_ZERO`（确证 0 次有效播放，可保留已确证且有限非负的部分 `totalWatchSeconds`）、`PLAYED`（确证 `>= 1` 次有效播放）与 `UNKNOWN`（历史未建立/未追踪）。**严禁将 `UNKNOWN` 冒充 `CONFIRMED_ZERO`**，严禁把 Catalog 初次导入时间冒充真实新增媒体时间。
+- **计数与事件边界**：区分「打开/选择」「成功开始」「有效播放」「跳过」「失败」「真实观看时长」「观看位置」；Seek、暂停、缓冲、卡顿不得虚增观看时长；重复提交或断线重试须去重；自动化兼容探测（如 `batchProbe=1`）不得污染观看历史。
+- **先过滤后排序 + 会话冻结**：排序前排除 `accessible === false`、冲突隔离项及 `isDisliked === true`；播放失败需有熔断机制防止循环跳过风暴；播放会话内使用不可变 **`frozenQueue`** 快照，后台扫描或统计更新不得导致 `Prev`/`Next` 中途重排。
+- **三层架构分离（Issue #34 审查方向）**：严格分离 **`Discovery Scope`（候选发现范围 allowlist）→ `Compatibility/Playback Admission`（兼容准入）→ `Automated Queue Policy`（自动队列策略）**；根目录离线仅置 `accessible: false`，不视为删除，不清除历史或收藏。
+- **跨根去重与冲突隔离（#35 @ `d7fe20fa` / #36 @ `bcedafaa`）**：同一物理 `assetId` 跨根观测仅保留 1 条，存在在线观测时按 `(rootId, filePath)` 确定性仲裁；物理参数或身份冲突的记录进入 `quarantinedItems`，绝不流入播放队列。
 
-### 3.4 iPhone UX: One-Tap Batch Probe & Subjective Audio/Comfort Confirmation
-- **User-gesture start**: Safari requires a user gesture to avoid `AUTOPLAY_POLICY_BLOCKED`. What is the cleanest one-tap entry flow to launch a sequential batch probe (e.g., priority queue of historical evidence-incomplete + 10-bit `Main 10` representatives) with clear screen-awake / interruption guidance?
-- **Resilience & legibility**: How should progress, checkpoint/resume, per-item failure category (`AUTOPLAY_POLICY_BLOCKED`, `TRANSPORT_ERROR`, `DECODE_ERROR`, `TIMEOUT`, `UNKNOWN`), and skip-on-failure status be presented on a portrait iPhone screen?
-- **Subjective confirmation boundary**: Automated probes can record objective decode metrics (`videoWidth`, `videoHeight`, `rVFC`, `currentTime`, optional `sustainedPlaySec` / `seekRecovered`) but **must never fabricate subjective audio or VR comfort acceptance**.
-  - Open question: should subjective confirmation (audible unmuted audio, stereo alignment, visual comfort, controller usability) live as a lightweight post-probe prompt per item, a deferred *Needs Level 2/3 Check* queue, or an in-headset/post-exit checklist?
-- How do users distinguish *playable for quick preview (Level 1)* from *verified for full VR viewing (Level 2/3)* without jargon overload?
+### 1.3 身份、命名、映射与元数据权威（Issue #18 / #30 / #33）
+- **保留用户可读文件名**：不改为 hash 或内部 ID；目录与路径仅表示物理位置，不是视频身份。
+- **逻辑实体与物理资产分离**：概念上区分逻辑 `Video`（`logicalMediaKey`）与物理 `FileAsset`（`assetId` / `fingerprintId`）。`UNRESOLVED` 时 `logicalMediaKey` 保持 `null`；**严禁仅凭文件名、番号或 `fileSize + durationSeconds` 臆测合并**；物理健康指纹与逻辑身份严格分离（Issue #30 尚未闭环）。
+- **VR Mapping 分层**：`Viewer Profile`（设备光学模型）与 `Per-video Projection Profile`（单视频投影/立体布局）严格分离；默认映射须显式标记为未确认 fallback，不能冒充已校准。
+- **外部元数据只读边界**：Stash-first 仅为候选架构，非已批准生产依赖；局部内容范围、表示关系、VR Mapping 与兼容性证据均属 VREconder 本地权威字段，外部元数据不得覆盖。
+
+### 1.4 兼容性分级与事务安全（KB / ADR-0001）
+- **Compatibility Levels 1–4 严格分离**：Level 1 首帧解码（`PASS_VIDEO`）、Level 2 持续播放、Level 3 完整 VR 体验、Level 4 授权批量归一化。不得把 Level 1 通过等同于 Level 2/3 验收或 Level 4 改写许可。
+- **事务性归一化（ADR-0001）**：原地原子替换维持单份权威物理副本，验证通过前保留原文件。
+- **客观探测与主观体验分离**：自动探测仅记录客观解码指标，绝不伪造主观听感、立体对齐或 VR 舒适度结论。
 
 ---
 
-## 4. Suggested Next-Phase Deliverable
+## 2. 本次新增需求（Newly Added Requirements）
 
-Before writing UI or backend migration code, resolve Section 3 in a short follow-up review covering:
-1. Chosen playlist taxonomy and `frozenQueue` refresh rules.
-2. Exact behavior-signal thresholds (explicitly excluding `batchProbe=1` runs).
-3. Authoritative rebind contract between `journal.mjs`, watch-history ledger, and `DeviceProbeCache`.
-4. Minimal iPhone wireframe/flow for one-tap batch probe + human-confirmed Level 2/3 checklist.
+以下需求为本次设计对账新增，**仅确认需求方向，不代表 UI、算法参数或数据源已定型**：
+
+### 2.1 新鲜度（Freshness）作为智能播放主要驱动力
+- 在既有「均衡推荐」方向上，明确将 **新鲜度（Freshness）** 提升为智能播放的核心驱动因素之一，用于避免长期重复推荐熟悉内容、持续激活久未看/少看/未看资产。
+- 新鲜度的具体计算口径、时间衰减与各信号权重留待第 3 节设计。
+
+### 2.2 新增/明确排序维度
+智能播放与浏览视图需支持按以下维度排序（与既有「我的收藏默认按 `effectivePlayCount ASC`」并行且不冲突）：
+- **最久未看（Least-Recently-Watched）**：按最近有效播放时间升序（`CONFIRMED_ZERO` / `UNKNOWN` 落位规则待定）。
+- **观看频率（Watch Frequency）**：按有效播放次数或频率由低到高（或按需切换方向）。
+- **收藏偏好（Favorite Preference）**：突出已收藏条目（`isFavorite`），既可作为独立虚拟列表，也可作为智能推荐混合因子。
+
+### 2.3 未来独立筛选维度（演员与三类年龄）
+规划在浏览与队列构建上游支持彼此独立的筛选维度（**不冻结 UI 与元数据来源**）：
+- **演员（Performer）**：支持按单个或多个演员筛选与检索（需考虑别名归并）。
+- **演员当前年龄（Current Age）**：按演员当前周岁/年龄段筛选。
+- **拍摄时年龄（Age at Filming）**：按作品拍摄/制作日期与演员出生日期推算。
+- **发行时年龄（Age at Release）**：按作品发行/发布日期与演员出生日期推算。
+- **语义边界**：三类年龄维度彼此独立；缺失出生日期、拍摄日期或发行日期（或仅有出生年份）时，必须显式保持未知/不确定状态，**严禁伪造精确年龄**。
+
+---
+
+## 3. 待设计问题（Open Design Questions — 未冻结）
+
+> 以下各项均处于开放设计状态；在通过专项评审前，**不得冻结 UI 形态、算法权重或元数据数据源**。
+
+### 3.1 新鲜度模型与智能排序权重
+- `BALANCED` 模式中，「新鲜度」「观看频率」「收藏偏好」「确证未看」的权重、分桶比例、防连播窗口与确定性随机策略如何设计？
+- 「最久未看」排序中，`CONFIRMED_ZERO` 与 `UNKNOWN` 应置顶、分桶隔离还是仅在显式切换时纳入？
+- 收藏夹默认严格 `effectivePlayCount ASC` 与用户临时切换「最久未看 / 观看频率」排序之间如何衔接？
+
+### 3.2 iPhone 播放列表分组与筛选 UI
+- 顶层视图如何分组（例如均衡推荐、收藏、确证未看、历史未知、久未看、待探测/受阻）？动态智能列表与未来用户自建列表如何协作？
+- `isDisliked` 条目在浏览界面是隐藏、折叠还是仅显式筛选可见？收藏与不喜欢共存时的冲突提示形态如何设计？
+- `frozenQueue` 的刷新触发条件（用户手动刷新 / 队列播完 / 新会话）。
+- 竖屏 iPhone 上演员与三类年龄独立筛选器的交互形态，以及缺失值（`UNKNOWN`）筛选开关。
+
+### 3.3 元数据来源、覆盖率与字段置信度
+- 演员规范名、别名、出生日期/出生年份、拍摄日期与发行日期采用哪些权威来源？多来源冲突时如何裁决与留痕（依赖 Issue #33 实测结果，不预设单一 provider）？
+- 不同语料（如日本 / 欧美）的字段缺失率及「仅知出生年份」精度如何向筛选器如实表达？
+- 外部 Catalog（Stash-first 候选）与 VREconder 本地缓存的读写分工、增量刷新与离线可用策略。
+
+### 3.4 自动分类阈值与探测隔离
+- 区分「意外打开/兼容性探测」与 `PLAYED` 的阈值（有效播放秒数、占比、非 `batchProbe=1` 会话标记）。
+- 是否引入软性自动标签（如常回看、长会话候选、快速跳过），以及冷却、撤销与误标保护；不变量：行为信号**永不自动设置 `isDisliked`**、永不删除/隐藏资产、永不修改兼容准入状态。
+
+### 3.5 原地归一化后的历史与探测证据重绑
+- 原地归一化（如 `hev1 -> hvc1` + `+faststart`）会改变物理 `size`/`mtimeMs` 并生成新 `fingerprintId`。当 `logicalMediaKey` 为 `UNRESOLVED` 时，历史、收藏与不喜欢如何安全继承（journal 谱系边 / 依赖 #30 裁定 / 人工对账报告）？
+- 容器字节变化后，旧 `DeviceProbeCache`（按 `fingerprintId` 索引）不得无条件沿用为 Level 2/3 通过证据；重验规则及 `CLEANUP_PENDING` / `RECOVERY_REQUIRED` 回滚边界待定。
+
+### 3.6 iPhone 一键批量探测与主观确认流程
+- 满足 Safari 用户手势要求（规避 `AUTOPLAY_POLICY_BLOCKED`）的最小启动流、断点续测、常亮提示及失败分类展示（`AUTOPLAY_POLICY_BLOCKED` / `TRANSPORT_ERROR` / `DECODE_ERROR` / `TIMEOUT` / `UNKNOWN`）。
+- 客观解码指标与主观确认（可听音频、立体对齐、舒适度、手柄响应）的交接方式（逐条提示、延后清单或退出头显后清单）。
+
+---
+
+## 4. 下一步前置门禁（实施前须裁定）
+
+1. 完成新鲜度口径、多维排序规则及 `frozenQueue` 刷新边界的轻量规格评审。
+2. 明确有效播放阈值与 `batchProbe=1` 隔离规则，确保历史账本零污染。
+3. 结合 Issue #30 明确归一化后的身份/历史/探测证据重绑契约。
+4. 结合 Issue #33 实测覆盖率评估演员与三类年龄字段的数据来源与缺失态策略。

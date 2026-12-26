@@ -1,11 +1,18 @@
 /**
  * Real iPhone <video> Batch-Probe Client (?mode=batch on /compat-preflight)
- * Polls GET /api/batch-probe/state, probes each sample via /video?path=...,
- * verifies range + metadata + non-zero dimensions + rVFC/currentTime,
- * and posts results to POST /api/batch-probe/report until COMPLETED.
+ *
+ * Implements separate, objective L1 and L2 automated probing:
+ * - L1 (l1Verdict): HTTP 206 + loadedmetadata + videoWidth > 0 && videoHeight > 0 + rVFC >= 1
+ * - L2 (l2Verdict, runs automatically when verifyL2 !== false and L1 passed):
+ *   1. Sustained playback: advancing currentTime + advancing rVFC delta over sustainedTargetSec
+ *   2. Midpoint seek recovery: seek to duration * 0.5 (if finite duration > 2s), confirm landed
+ *      position near target and >= 1 post-seek rVFC frame
+ * Never fabricates subjective audio/comfort acceptance fields.
  */
 
 const DEFAULT_TIMEOUT_MS = 15000;
+const DEFAULT_SUSTAINED_TARGET_SEC = 5.0;
+const DEFAULT_SEEK_TIMEOUT_MS = 8000;
 
 async function checkRangeStatus(videoUrl, timeoutMs) {
   const ctrl = new AbortController();
@@ -14,9 +21,9 @@ async function checkRangeStatus(videoUrl, timeoutMs) {
     const res = await fetch(videoUrl, { headers: { Range: 'bytes=0-1' }, signal: ctrl.signal });
     const status = res.status;
     try { await res.body?.cancel(); } catch {}
-    return { rangeStatus: status, rangeOk: status === 206 || status === 200 };
+    return { rangeStatus: status, rangeOk: status === 206 || status === 200, range206: status === 206 };
   } catch (err) {
-    return { rangeStatus: 0, rangeOk: false, rangeError: err.message };
+    return { rangeStatus: 0, rangeOk: false, range206: false, rangeError: err.message };
   } finally {
     clearTimeout(timer);
   }
@@ -43,7 +50,228 @@ function classifyMediaError(err) {
   return 'UNKNOWN';
 }
 
-export async function probeSampleVideo(videoEl, sample, { onProgress, sustainedPlaySec = null, seekRecovered = null } = {}) {
+function round3(n) {
+  return Number.isFinite(n) ? Number(n.toFixed(3)) : null;
+}
+
+function buildPayload(base) {
+  return {
+    sampleId: base.sampleId,
+    fingerprintId: base.fingerprintId,
+    verdict: base.verdict,
+    l1Verdict: base.l1Verdict,
+    l2Verdict: base.l2Verdict,
+    failureCategory: base.verdict === 'PASS_VIDEO' ? null : (base.failureCategory || (base.verdict === 'TIMEOUT' ? 'TIMEOUT' : 'UNKNOWN')),
+    rangeStatus: base.rangeStatus,
+    rangeOk: base.rangeOk,
+    metadataLoaded: base.metadataLoaded,
+    readyState: base.readyState,
+    videoWidth: base.videoWidth,
+    videoHeight: base.videoHeight,
+    rvfcFrameCount: base.rvfcFrameCount,
+    rVFC: base.rvfcFrameCount,
+    currentTimeSec: base.currentTimeSec,
+    currentTime: base.currentTimeSec,
+    durationSec: base.durationSec,
+    sustainedPlaySec: base.sustainedPlaySec,
+    sustainedRvfcDelta: base.sustainedRvfcDelta,
+    seekRecovered: base.seekRecovered,
+    seekTargetSec: base.seekTargetSec,
+    seekLandedSec: base.seekLandedSec,
+    postSeekRvfcDelta: base.postSeekRvfcDelta,
+    mediaErrorCode: base.mediaErrorCode,
+    deviceEnv: base.deviceEnv,
+    errorCode: base.errorCode,
+    reason: base.reason
+  };
+}
+
+function safeResetVideo(videoEl) {
+  try {
+    videoEl.pause();
+    videoEl.removeAttribute?.('src');
+    videoEl.load?.();
+  } catch {}
+}
+
+/**
+ * Runs objective L2 verification on an already-playing videoEl that passed L1:
+ *   1. Sustained playback (real advancing currentTime + advancing rVFC delta)
+ *   2. Midpoint seek recovery (duration * 0.5 when finite duration > 2s)
+ */
+async function runL2Verification(videoEl, {
+  sustainedTargetSec,
+  seekTimeoutMs,
+  l2TimeoutMs,
+  getRvfcCount,
+  onProgress
+}) {
+  const startTimeSec = Number(videoEl.currentTime || 0);
+  const startRvfc = getRvfcCount();
+  const duration = Number(videoEl.duration);
+  const hasFiniteDuration = Number.isFinite(duration) && duration > 0;
+  const maxSustainedWaitMs = Math.max(2000, Math.min(l2TimeoutMs, Math.ceil(sustainedTargetSec * 2500) + 2000));
+
+  const sustainedResult = await new Promise((resolve) => {
+    let done = false;
+    let pollId = null;
+    let timerId = null;
+    const finish = (ok, reason = null, mediaErrorCode = null) => {
+      if (done) return;
+      done = true;
+      if (pollId) clearInterval(pollId);
+      if (timerId) clearTimeout(timerId);
+      videoEl.removeEventListener('error', onErr);
+      videoEl.removeEventListener('ended', onEnded);
+      const elapsed = Math.max(0, Number(videoEl.currentTime || 0) - startTimeSec);
+      const rvfcDelta = Math.max(0, getRvfcCount() - startRvfc);
+      resolve({ ok, sustainedPlaySec: round3(elapsed), sustainedRvfcDelta: rvfcDelta, reason, mediaErrorCode });
+    };
+    const check = () => {
+      const elapsed = Math.max(0, Number(videoEl.currentTime || 0) - startTimeSec);
+      const rvfcDelta = Math.max(0, getRvfcCount() - startRvfc);
+      if (typeof onProgress === 'function') {
+        onProgress({ phase: 'L2_SUSTAINED', sustainedPlaySec: round3(elapsed), sustainedRvfcDelta: rvfcDelta, currentTimeSec: round3(videoEl.currentTime || 0) });
+      }
+      if (elapsed >= sustainedTargetSec && rvfcDelta >= 1) finish(true);
+    };
+    const onEnded = () => {
+      const elapsed = Math.max(0, Number(videoEl.currentTime || 0) - startTimeSec);
+      const rvfcDelta = Math.max(0, getRvfcCount() - startRvfc);
+      const reachedEnd = hasFiniteDuration && elapsed > 0 && Number(videoEl.currentTime || 0) >= duration - 0.5;
+      finish(reachedEnd && rvfcDelta >= 1, reachedEnd ? null : 'Video ended before sustained window');
+    };
+    const onErr = () => {
+      const code = videoEl.error ? `MEDIA_ERR_${videoEl.error.code}` : 'MEDIA_ERR';
+      finish(false, videoEl.error?.message || 'Video error during L2 sustained playback', code);
+    };
+    videoEl.addEventListener('error', onErr);
+    videoEl.addEventListener('ended', onEnded);
+    pollId = setInterval(check, 100);
+    timerId = setTimeout(() => {
+      const elapsed = Math.max(0, Number(videoEl.currentTime || 0) - startTimeSec);
+      const rvfcDelta = Math.max(0, getRvfcCount() - startRvfc);
+      finish(false, `Sustained playback incomplete: advanced ${round3(elapsed)}s (target ${sustainedTargetSec}s), rVFC delta=${rvfcDelta}`);
+    }, maxSustainedWaitMs);
+    check();
+  });
+
+  if (!sustainedResult.ok) {
+    return {
+      l2Verdict: 'L2_FAIL',
+      sustainedPlaySec: sustainedResult.sustainedPlaySec,
+      sustainedRvfcDelta: sustainedResult.sustainedRvfcDelta,
+      seekRecovered: null,
+      seekTargetSec: null,
+      seekLandedSec: null,
+      postSeekRvfcDelta: 0,
+      errorCode: sustainedResult.mediaErrorCode || 'L2_SUSTAINED_FAIL',
+      mediaErrorCode: sustainedResult.mediaErrorCode,
+      reason: sustainedResult.reason
+    };
+  }
+
+  // Midpoint seek recovery (only when finite duration > 2s)
+  if (!hasFiniteDuration || duration <= 2) {
+    return {
+      l2Verdict: 'L2_PASS',
+      sustainedPlaySec: sustainedResult.sustainedPlaySec,
+      sustainedRvfcDelta: sustainedResult.sustainedRvfcDelta,
+      seekRecovered: null,
+      seekTargetSec: null,
+      seekLandedSec: null,
+      postSeekRvfcDelta: 0,
+      errorCode: null,
+      mediaErrorCode: null,
+      reason: null
+    };
+  }
+
+  const seekTargetSec = round3(duration * 0.5);
+  const toleranceSec = Math.max(2.0, duration * 0.05);
+  const seekResult = await new Promise((resolve) => {
+    let done = false;
+    let seeked = false;
+    let rvfcAtSeeked = 0;
+    let landedSec = null;
+    let pollId = null;
+    let timerId = null;
+
+    const finish = (recovered, reason = null, mediaErrorCode = null) => {
+      if (done) return;
+      done = true;
+      if (pollId) clearInterval(pollId);
+      if (timerId) clearTimeout(timerId);
+      videoEl.removeEventListener('seeked', onSeeked);
+      videoEl.removeEventListener('error', onErr);
+      const postSeekRvfcDelta = seeked ? Math.max(0, getRvfcCount() - rvfcAtSeeked) : 0;
+      resolve({
+        seekRecovered: recovered,
+        seekTargetSec,
+        seekLandedSec: landedSec,
+        postSeekRvfcDelta,
+        reason,
+        mediaErrorCode
+      });
+    };
+
+    const checkPostSeek = () => {
+      if (!seeked) return;
+      const postDelta = Math.max(0, getRvfcCount() - rvfcAtSeeked);
+      const nearTarget = landedSec !== null && Math.abs(landedSec - seekTargetSec) <= toleranceSec;
+      if (typeof onProgress === 'function') {
+        onProgress({ phase: 'L2_SEEK', seekTargetSec, seekLandedSec: landedSec, postSeekRvfcDelta: postDelta });
+      }
+      if (nearTarget && postDelta >= 1) finish(true);
+    };
+
+    const onSeeked = () => {
+      seeked = true;
+      landedSec = round3(Number(videoEl.currentTime || 0));
+      rvfcAtSeeked = getRvfcCount();
+      if (Math.abs(landedSec - seekTargetSec) > toleranceSec) {
+        finish(false, `Seek landed at ${landedSec}s, outside target ${seekTargetSec}s (±${round3(toleranceSec)}s)`);
+        return;
+      }
+      checkPostSeek();
+    };
+
+    const onErr = () => {
+      const code = videoEl.error ? `MEDIA_ERR_${videoEl.error.code}` : 'MEDIA_ERR';
+      finish(false, videoEl.error?.message || 'Video error during L2 seek recovery', code);
+    };
+
+    videoEl.addEventListener('seeked', onSeeked);
+    videoEl.addEventListener('error', onErr);
+    pollId = setInterval(checkPostSeek, 100);
+    timerId = setTimeout(() => {
+      if (!seeked) finish(false, `Seek to ${seekTargetSec}s timed out after ${seekTimeoutMs}ms`);
+      else finish(false, `No post-seek rVFC frame within ${seekTimeoutMs}ms (landed ${landedSec}s)`);
+    }, seekTimeoutMs);
+
+    try {
+      videoEl.currentTime = seekTargetSec;
+    } catch (err) {
+      finish(false, err?.message || 'Failed to assign videoEl.currentTime for seek');
+    }
+  });
+
+  return {
+    l2Verdict: seekResult.seekRecovered ? 'L2_PASS' : 'L2_FAIL',
+    sustainedPlaySec: sustainedResult.sustainedPlaySec,
+    sustainedRvfcDelta: sustainedResult.sustainedRvfcDelta,
+    seekRecovered: seekResult.seekRecovered,
+    seekTargetSec: seekResult.seekTargetSec,
+    seekLandedSec: seekResult.seekLandedSec,
+    postSeekRvfcDelta: seekResult.postSeekRvfcDelta,
+    errorCode: seekResult.seekRecovered ? null : (seekResult.mediaErrorCode || 'L2_SEEK_FAIL'),
+    mediaErrorCode: seekResult.mediaErrorCode,
+    reason: seekResult.reason
+  };
+}
+
+export async function probeSampleVideo(videoEl, sample, options = {}) {
+  const { onProgress } = options;
   const sampleId = sample.sampleId || sample.id;
   const fingerprintId = sample.fingerprintId || null;
   const deviceEnv = collectDeviceEnv();
@@ -52,36 +280,48 @@ export async function probeSampleVideo(videoEl, sample, { onProgress, sustainedP
     ? baseVideoUrl
     : `${baseVideoUrl}${baseVideoUrl.includes('?') ? '&' : '?'}batchProbe=1`;
   const timeoutMs = Number(sample.timeoutMs) > 0 ? Number(sample.timeoutMs) : DEFAULT_TIMEOUT_MS;
+  const verifyL2 = sample.verifyL2 !== undefined ? sample.verifyL2 !== false : options.verifyL2 !== false;
+  const sustainedTargetSec = Number(sample.sustainedTargetSec ?? options.sustainedTargetSec ?? DEFAULT_SUSTAINED_TARGET_SEC);
+  const seekTimeoutMs = Number(sample.seekTimeoutMs ?? options.seekTimeoutMs ?? DEFAULT_SEEK_TIMEOUT_MS);
+  const l2TimeoutMs = Number(sample.l2TimeoutMs ?? options.l2TimeoutMs ?? Math.max(timeoutMs, Math.ceil(sustainedTargetSec * 2500) + seekTimeoutMs));
 
   const rangeInfo = await checkRangeStatus(videoUrl, timeoutMs);
-  if (!rangeInfo.rangeOk) {
-    return {
+  if (!rangeInfo.range206) {
+    const isHttp200 = rangeInfo.rangeStatus === 200;
+    return buildPayload({
       sampleId,
       fingerprintId,
       verdict: 'FAIL',
+      l1Verdict: 'L1_FAIL',
+      l2Verdict: 'L2_SKIPPED',
       failureCategory: 'TRANSPORT_ERROR',
       rangeStatus: rangeInfo.rangeStatus,
-      rangeOk: false,
+      rangeOk: rangeInfo.rangeOk,
       metadataLoaded: false,
       readyState: 0,
       videoWidth: 0,
       videoHeight: 0,
       rvfcFrameCount: 0,
-      rVFC: 0,
       currentTimeSec: 0,
-      currentTime: 0,
       durationSec: 0,
-      sustainedPlaySec: Number.isFinite(sustainedPlaySec) ? sustainedPlaySec : null,
-      seekRecovered: typeof seekRecovered === 'boolean' ? seekRecovered : null,
+      sustainedPlaySec: null,
+      sustainedRvfcDelta: null,
+      seekRecovered: null,
+      seekTargetSec: null,
+      seekLandedSec: null,
+      postSeekRvfcDelta: null,
       mediaErrorCode: null,
       deviceEnv,
-      errorCode: `HTTP_${rangeInfo.rangeStatus || 'RANGE_ERR'}`,
-      reason: rangeInfo.rangeError || `Range probe returned HTTP ${rangeInfo.rangeStatus}`
-    };
+      errorCode: isHttp200 ? 'HTTP_200_NOT_206' : `HTTP_${rangeInfo.rangeStatus || 'RANGE_ERR'}`,
+      reason: rangeInfo.rangeError || (isHttp200
+        ? 'Range probe returned HTTP 200 instead of required HTTP 206 for L1'
+        : `Range probe returned HTTP ${rangeInfo.rangeStatus}`)
+    });
   }
 
   return new Promise((resolve) => {
     let settled = false;
+    let l1Passed = false;
     let metadataLoaded = false;
     let rvfcFrameCount = 0;
     let rvfcHandle = null;
@@ -95,24 +335,23 @@ export async function probeSampleVideo(videoEl, sample, { onProgress, sustainedP
         try { videoEl.cancelVideoFrameCallback(rvfcHandle); } catch {}
       }
       videoEl.removeEventListener('loadedmetadata', onMeta);
-      videoEl.removeEventListener('timeupdate', checkPass);
+      videoEl.removeEventListener('timeupdate', checkL1Pass);
       videoEl.removeEventListener('error', onError);
-      try {
-        videoEl.pause();
-        videoEl.removeAttribute('src');
-        videoEl.load();
-      } catch {}
+      safeResetVideo(videoEl);
     };
 
-    const finish = (verdict, errorCode = null, reason = null, failureCategory = null, mediaErrorCode = null) => {
+    const finish = (opts) => {
       if (settled) return;
       settled = true;
-      const currentTimeSec = Number((videoEl.currentTime || 0).toFixed(3));
-      const payload = {
+      const currentTimeSec = round3(Number(videoEl.currentTime || 0)) ?? 0;
+      const durationSec = Number.isFinite(videoEl.duration) ? round3(videoEl.duration) : 0;
+      const payload = buildPayload({
         sampleId,
         fingerprintId,
-        verdict,
-        failureCategory: verdict === 'PASS_VIDEO' ? null : (failureCategory || (verdict === 'TIMEOUT' ? 'TIMEOUT' : 'UNKNOWN')),
+        verdict: opts.verdict,
+        l1Verdict: opts.l1Verdict,
+        l2Verdict: opts.l2Verdict,
+        failureCategory: opts.failureCategory || null,
         rangeStatus: rangeInfo.rangeStatus,
         rangeOk: rangeInfo.rangeOk,
         metadataLoaded,
@@ -120,31 +359,72 @@ export async function probeSampleVideo(videoEl, sample, { onProgress, sustainedP
         videoWidth: videoEl.videoWidth || 0,
         videoHeight: videoEl.videoHeight || 0,
         rvfcFrameCount,
-        rVFC: rvfcFrameCount,
         currentTimeSec,
-        currentTime: currentTimeSec,
-        durationSec: Number.isFinite(videoEl.duration) ? Number(videoEl.duration.toFixed(3)) : 0,
-        sustainedPlaySec: Number.isFinite(sustainedPlaySec) ? sustainedPlaySec : null,
-        seekRecovered: typeof seekRecovered === 'boolean' ? seekRecovered : null,
-        mediaErrorCode,
+        durationSec,
+        sustainedPlaySec: opts.sustainedPlaySec ?? null,
+        sustainedRvfcDelta: opts.sustainedRvfcDelta ?? null,
+        seekRecovered: typeof opts.seekRecovered === 'boolean' ? opts.seekRecovered : null,
+        seekTargetSec: opts.seekTargetSec ?? null,
+        seekLandedSec: opts.seekLandedSec ?? null,
+        postSeekRvfcDelta: opts.postSeekRvfcDelta ?? null,
+        mediaErrorCode: opts.mediaErrorCode || null,
         deviceEnv,
-        errorCode,
-        reason
-      };
+        errorCode: opts.errorCode || null,
+        reason: opts.reason || null
+      });
       cleanup();
       resolve(payload);
     };
 
-    const checkPass = () => {
-      if (settled) return;
+    const checkL1Pass = () => {
+      if (settled || l1Passed) return;
       const vw = videoEl.videoWidth || 0;
       const vh = videoEl.videoHeight || 0;
-      const ct = videoEl.currentTime || 0;
       if (typeof onProgress === 'function') {
-        onProgress({ videoWidth: vw, videoHeight: vh, readyState: videoEl.readyState, networkState: videoEl.networkState, rvfcFrameCount, currentTimeSec: ct });
+        onProgress({ phase: 'L1', videoWidth: vw, videoHeight: vh, readyState: videoEl.readyState, networkState: videoEl.networkState, rvfcFrameCount, currentTimeSec: videoEl.currentTime || 0 });
       }
-      if (metadataLoaded && vw > 0 && vh > 0 && (rvfcFrameCount > 0 || ct > 0.2)) {
-        finish('PASS_VIDEO');
+      // Strict L1: HTTP 206 + loadedmetadata + non-zero dimensions + rVFC >= 1
+      if (metadataLoaded && vw > 0 && vh > 0 && rvfcFrameCount >= 1) {
+        l1Passed = true;
+        if (timerId) { clearTimeout(timerId); timerId = null; }
+        if (pollId) { clearInterval(pollId); pollId = null; }
+        videoEl.removeEventListener('timeupdate', checkL1Pass);
+
+        if (!verifyL2) {
+          finish({ verdict: 'PASS_VIDEO', l1Verdict: 'L1_PASS', l2Verdict: 'L2_SKIPPED' });
+          return;
+        }
+
+        void runL2Verification(videoEl, {
+          sustainedTargetSec,
+          seekTimeoutMs,
+          l2TimeoutMs,
+          getRvfcCount: () => rvfcFrameCount,
+          onProgress
+        }).then((l2) => {
+          finish({
+            verdict: 'PASS_VIDEO',
+            l1Verdict: 'L1_PASS',
+            l2Verdict: l2.l2Verdict,
+            sustainedPlaySec: l2.sustainedPlaySec,
+            sustainedRvfcDelta: l2.sustainedRvfcDelta,
+            seekRecovered: l2.seekRecovered,
+            seekTargetSec: l2.seekTargetSec,
+            seekLandedSec: l2.seekLandedSec,
+            postSeekRvfcDelta: l2.postSeekRvfcDelta,
+            errorCode: l2.errorCode,
+            mediaErrorCode: l2.mediaErrorCode,
+            reason: l2.reason
+          });
+        }).catch((err) => {
+          finish({
+            verdict: 'PASS_VIDEO',
+            l1Verdict: 'L1_PASS',
+            l2Verdict: 'UNKNOWN',
+            errorCode: 'L2_EXCEPTION',
+            reason: err?.message || 'Unexpected error during L2 verification'
+          });
+        });
       }
     };
 
@@ -152,40 +432,63 @@ export async function probeSampleVideo(videoEl, sample, { onProgress, sustainedP
       if (settled || typeof videoEl.requestVideoFrameCallback !== 'function') return;
       rvfcHandle = videoEl.requestVideoFrameCallback(() => {
         rvfcFrameCount += 1;
-        checkPass();
+        checkL1Pass();
         if (!settled) scheduleRvfc();
       });
     };
 
     const onMeta = () => {
       metadataLoaded = true;
-      checkPass();
+      checkL1Pass();
     };
 
     const onError = () => {
+      if (l1Passed) return; // L2 handles its own error listener
       const err = videoEl.error;
       const mediaErrorCode = err ? `MEDIA_ERR_${err.code}` : 'MEDIA_ERR';
-      finish('FAIL', mediaErrorCode, err?.message || 'Video element error', classifyMediaError(err), mediaErrorCode);
+      finish({
+        verdict: 'FAIL',
+        l1Verdict: 'L1_FAIL',
+        l2Verdict: 'L2_SKIPPED',
+        failureCategory: classifyMediaError(err),
+        errorCode: mediaErrorCode,
+        mediaErrorCode,
+        reason: err?.message || 'Video element error'
+      });
     };
 
     videoEl.addEventListener('loadedmetadata', onMeta);
-    videoEl.addEventListener('timeupdate', checkPass);
+    videoEl.addEventListener('timeupdate', checkL1Pass);
     videoEl.addEventListener('error', onError);
 
-    timerId = setTimeout(() => finish('TIMEOUT', 'PROBE_TIMEOUT', `Timed out after ${timeoutMs}ms`, 'TIMEOUT', null), timeoutMs);
-    pollId = setInterval(checkPass, 150);
+    timerId = setTimeout(() => finish({
+      verdict: 'TIMEOUT',
+      l1Verdict: 'UNKNOWN',
+      l2Verdict: 'L2_SKIPPED',
+      failureCategory: 'TIMEOUT',
+      errorCode: 'PROBE_TIMEOUT',
+      reason: `Timed out after ${timeoutMs}ms waiting for L1 (HTTP 206 + metadata + dimensions + rVFC >= 1)`
+    }), timeoutMs);
+    pollId = setInterval(checkL1Pass, 150);
     scheduleRvfc();
 
     videoEl.muted = true;
     videoEl.playsInline = true;
     videoEl.src = videoUrl;
-    videoEl.load();
-    Promise.resolve(videoEl.play()).catch((err) => {
-      if (settled) return;
+    videoEl.load?.();
+    Promise.resolve(videoEl.play?.()).catch((err) => {
+      if (settled || l1Passed) return;
       const name = String(err?.name || '');
       const msg = String(err?.message || '');
       if (name === 'NotAllowedError' || /notallowed|user gesture|autoplay/i.test(msg)) {
-        finish('FAIL', 'AUTOPLAY_POLICY_BLOCKED', msg || 'Playback blocked by autoplay policy', 'AUTOPLAY_POLICY_BLOCKED', null);
+        finish({
+          verdict: 'FAIL',
+          l1Verdict: 'L1_FAIL',
+          l2Verdict: 'L2_SKIPPED',
+          failureCategory: 'AUTOPLAY_POLICY_BLOCKED',
+          errorCode: 'AUTOPLAY_POLICY_BLOCKED',
+          reason: msg || 'Playback blocked by autoplay policy'
+        });
       }
     });
   });
@@ -196,7 +499,9 @@ export function startBatchProbeClient({
   onStateChange,
   onSampleResult,
   onTrace,
-  pollIntervalMs = 1200
+  pollIntervalMs = 1200,
+  verifyL2 = true,
+  sustainedTargetSec = DEFAULT_SUSTAINED_TARGET_SEC
 } = {}) {
   let stopped = false;
   let probing = false;
@@ -228,8 +533,10 @@ export function startBatchProbeClient({
         }
 
         probing = true;
-        trace(`Probing ${sid} (${sample.relPath || sample.streamUrl})...`, 'info');
+        trace(`Probing ${sid} (L1${verifyL2 ? '+L2' : ''})...`, 'info');
         const result = await probeSampleVideo(videoEl, sample, {
+          verifyL2,
+          sustainedTargetSec,
           onProgress: (p) => {
             if (typeof onStateChange === 'function') onStateChange(state, p);
           }
@@ -242,7 +549,10 @@ export function startBatchProbeClient({
           body: JSON.stringify(result)
         });
         const repJson = await repRes.json();
-        trace(`${sid} => ${repJson.verdict || result.verdict} (${result.videoWidth}x${result.videoHeight}, rVFC=${result.rvfcFrameCount}, t=${result.currentTimeSec}s)`, repJson.passed ? 'ok' : 'err');
+        trace(
+          `${sid} => ${repJson.verdict || result.verdict} [L1=${result.l1Verdict}, L2=${result.l2Verdict}] (${result.videoWidth}x${result.videoHeight}, rVFC=${result.rvfcFrameCount}, sust=${result.sustainedPlaySec ?? '-'}s, seek=${result.seekRecovered ?? '-'})`,
+          repJson.passed ? 'ok' : 'err'
+        );
         if (typeof onSampleResult === 'function') onSampleResult(sample, result, repJson);
         probing = false;
         if (!stopped) setTimeout(tick, 150);

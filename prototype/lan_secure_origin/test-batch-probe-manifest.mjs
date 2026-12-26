@@ -19,8 +19,11 @@ import {
   FAILURE_CATEGORIES,
   buildPriorityProbeQueue,
   classifyProbeFailure,
-  createBatchProbeRunner
+  createBatchProbeRunner,
+  createMultiBatchProbeSession
 } from './src/server/batch-probe-runner.mjs';
+import { probeSampleVideo } from './src/controls/batch-probe-client.js';
+import { buildPriorityPlanFromCache, sanitizePlanForOutput } from './start-priority-probe.mjs';
 
 let passed = 0;
 let total = 0;
@@ -363,6 +366,191 @@ await test('buildPriorityProbeQueue orders 10 historical incomplete + 6 distinct
   assert.equal(groups.size, 6);
   assert.equal(validateBatchProbeManifest(buildBatchProbeManifest({ items: plan.batches[0] })).valid, true);
   assert.equal(validateBatchProbeManifest(buildBatchProbeManifest({ items: plan.batches[1] })).valid, true);
+});
+
+function createMockVideoElement({ duration = 10, width = 3840, height = 1920, advanceTimeStep = 0.03, seekBehavior = 'ok', emitRvfcPostSeek = true } = {}) {
+  const listeners = new Map();
+  let rvfcCb = null;
+  let rvfcSeq = 0;
+  let currentTime = 0;
+  let tickTimer = null;
+  let seekedOnce = false;
+  const el = {
+    muted: false,
+    playsInline: false,
+    src: '',
+    duration,
+    readyState: 0,
+    networkState: 1,
+    videoWidth: 0,
+    videoHeight: 0,
+    error: null,
+    get currentTime() { return currentTime; },
+    set currentTime(val) {
+      if (seekBehavior === 'wrong_landing') currentTime = 0.5;
+      else currentTime = val;
+      seekedOnce = true;
+      setTimeout(() => {
+        if (seekBehavior === 'timeout') return;
+        for (const fn of listeners.get('seeked') || []) fn();
+        if (emitRvfcPostSeek && rvfcCb) {
+          const cb = rvfcCb; rvfcCb = null; cb(Date.now());
+        }
+      }, 15);
+    },
+    addEventListener(evt, fn) {
+      if (!listeners.has(evt)) listeners.set(evt, []);
+      listeners.get(evt).push(fn);
+    },
+    removeEventListener(evt, fn) {
+      const arr = listeners.get(evt);
+      if (arr) listeners.set(evt, arr.filter((x) => x !== fn));
+    },
+    requestVideoFrameCallback(cb) {
+      rvfcCb = cb;
+      rvfcSeq += 1;
+      return rvfcSeq;
+    },
+    cancelVideoFrameCallback() { rvfcCb = null; },
+    load() {},
+    pause() { if (tickTimer) { clearInterval(tickTimer); tickTimer = null; } },
+    removeAttribute() { el.src = ''; },
+    play() {
+      el.videoWidth = width;
+      el.videoHeight = height;
+      el.readyState = 4;
+      setTimeout(() => {
+        for (const fn of listeners.get('loadedmetadata') || []) fn();
+      }, 10);
+      tickTimer = setInterval(() => {
+        currentTime += advanceTimeStep;
+        if (rvfcCb && (!seekedOnce || emitRvfcPostSeek)) {
+          const cb = rvfcCb; rvfcCb = null; cb(Date.now());
+        }
+      }, 15);
+      return Promise.resolve();
+    }
+  };
+  return el;
+}
+
+await test('probeSampleVideo distinguishes L1_PASS from L2_PASS and measures real sustainedPlaySec + seekRecovered', async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ status: 206, body: { cancel: async () => {} } });
+  try {
+    const l1Only = await probeSampleVideo(
+      createMockVideoElement({ duration: 20 }),
+      { sampleId: 's_l1_only', relPath: 'v1.mp4', timeoutMs: 2000 },
+      { verifyL2: false }
+    );
+    assert.equal(l1Only.verdict, 'PASS_VIDEO');
+    assert.equal(l1Only.l1Verdict, 'L1_PASS');
+    assert.equal(l1Only.l2Verdict, 'L2_SKIPPED');
+    assert.equal(l1Only.sustainedPlaySec, null);
+    assert.equal(l1Only.seekRecovered, null);
+
+    const l2Pass = await probeSampleVideo(
+      createMockVideoElement({ duration: 20, advanceTimeStep: 0.04 }),
+      { sampleId: 's_l2_pass', relPath: 'v2.mp4', timeoutMs: 2000 },
+      { verifyL2: true, sustainedTargetSec: 0.08, seekTimeoutMs: 1000 }
+    );
+    assert.equal(l2Pass.verdict, 'PASS_VIDEO');
+    assert.equal(l2Pass.l1Verdict, 'L1_PASS');
+    assert.equal(l2Pass.l2Verdict, 'L2_PASS');
+    assert.ok(l2Pass.sustainedPlaySec >= 0.08, `Expected sustainedPlaySec >= 0.08, got ${l2Pass.sustainedPlaySec}`);
+    assert.equal(l2Pass.seekRecovered, true);
+    assert.equal(l2Pass.seekTargetSec, 10);
+    assert.ok(Math.abs(l2Pass.seekLandedSec - 10) < 0.2, `Expected seekLandedSec near 10, got ${l2Pass.seekLandedSec}`);
+    assert.ok(l2Pass.postSeekRvfcDelta >= 1);
+
+    const l2SeekFail = await probeSampleVideo(
+      createMockVideoElement({ duration: 20, advanceTimeStep: 0.04, emitRvfcPostSeek: false }),
+      { sampleId: 's_l2_seek_fail', relPath: 'v3.mp4', timeoutMs: 2000 },
+      { verifyL2: true, sustainedTargetSec: 0.08, seekTimeoutMs: 250 }
+    );
+    assert.equal(l2SeekFail.verdict, 'PASS_VIDEO');
+    assert.equal(l2SeekFail.l1Verdict, 'L1_PASS');
+    assert.equal(l2SeekFail.l2Verdict, 'L2_FAIL');
+    assert.equal(l2SeekFail.seekRecovered, false);
+    assert.equal(l2SeekFail.postSeekRvfcDelta, 0);
+
+    globalThis.fetch = async () => ({ status: 200, body: { cancel: async () => {} } });
+    const non206 = await probeSampleVideo(
+      createMockVideoElement(),
+      { sampleId: 's_http200', relPath: 'v4.mp4', timeoutMs: 1000 }
+    );
+    assert.equal(non206.verdict, 'FAIL');
+    assert.equal(non206.l1Verdict, 'L1_FAIL');
+    assert.equal(non206.l2Verdict, 'L2_SKIPPED');
+    assert.equal(non206.errorCode, 'HTTP_200_NOT_206');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+await test('createMultiBatchProbeSession auto-advances across 2x8 priority batches and persists L1/L2 fields', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'batch-probe-multi-'));
+  try {
+    const batch1 = Array.from({ length: 8 }, (_, i) => makeSyntheticItem(i + 1, { id: `p_b1_${i + 1}` }));
+    const batch2 = Array.from({ length: 8 }, (_, i) => makeSyntheticItem(i + 9, { id: `p_b2_${i + 1}` }));
+    const session = createMultiBatchProbeSession({
+      batches: [batch1, batch2],
+      manifestIdPrefix: 'prio_test',
+      registryBaseDir: tmpDir,
+      probeSample: async (entry) => ({
+        verdict: 'PASS_VIDEO',
+        l1Verdict: 'L1_PASS',
+        l2Verdict: 'L2_PASS',
+        sustainedPlaySec: 5.02,
+        seekRecovered: true,
+        seekTargetSec: 60,
+        seekLandedSec: 60.1,
+        postSeekRvfcDelta: 3,
+        id: entry.id
+      })
+    });
+    const done = await session.start();
+    assert.equal(done.status, 'COMPLETED');
+    assert.equal(done.totalBatches, 2);
+    assert.equal(done.completedSamples, 16);
+    assert.equal(done.results[0].l1Verdict, 'L1_PASS');
+    assert.equal(done.results[0].l2Verdict, 'L2_PASS');
+    assert.equal(done.results[0].sustainedPlaySec, 5.02);
+    assert.equal(done.results[0].seekRecovered, true);
+    assert.equal(done.results[0].seekTargetSec, 60);
+    assert.equal(done.results[0].seekLandedSec, 60.1);
+    assert.equal(done.results[0].postSeekRvfcDelta, 3);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'prio_test_b1_checkpoint.json')), true);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'prio_test_b2_checkpoint.json')), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await test('buildPriorityPlanFromCache selects 10 incomplete + 6 distinct 10-bit reps into 2x8 sanitized batches', () => {
+  const mediaRoot = 'G:\\Media\\VR\\Render';
+  const factsCache = {};
+  for (let i = 0; i < 12; i += 1) {
+    const fp = `hist_fp_${String(i).padStart(2, '0')}`;
+    factsCache[fp] = {
+      fingerprint: { canonicalPath: `${mediaRoot}\\hist_${i}.mp4`, sizeBytes: 1000, mtimeMs: 1000 },
+      video: { codecName: 'hevc', codecTag: 'hev1', profile: 'Main 10', bitDepth: 10, level: 150, width: 5400, height: 2700, rFps: '60/1', avgFps: '60/1' },
+      videoCount: 1, audioCount: 1, subtitleCount: 0, chapterCount: 0, moovLocation: 'mdat_first', otherStreams: []
+    };
+  }
+  const widths = [3840, 4096, 4320, 5120, 5760, 6144, 7680];
+  widths.forEach((w, i) => {
+    const fp = `t10_fp_${String(i).padStart(2, '0')}`;
+    factsCache[fp] = {
+      fingerprint: { canonicalPath: `${mediaRoot}\\t10_${i}.mp4`, sizeBytes: 2000, mtimeMs: 2000 },
+      video: { codecName: 'hevc', codecTag: 'hev1', profile: 'Main 10', bitDepth: 10, level: 153, width: w, height: w / 2, rFps: '60/1', avgFps: '60/1' },
+      videoCount: 1, audioCount: 1, subtitleCount: 0, chapterCount: 0, moovLocation: 'mdat_first', otherStreams: []
+    };
+  });
+  const plan = buildPriorityPlanFromCache({ factsCache, mediaRoot });
+  assert.equal(plan.scopedEntries, 19);
+  const sanitized = sanitizePlanForOutput(plan);
+  assert.ok(!JSON.stringify(sanitized).includes(mediaRoot), 'Sanitized output must not leak media root paths');
 });
 
 console.log(`All ${passed}/${total} batch-probe-manifest tests passed.`);

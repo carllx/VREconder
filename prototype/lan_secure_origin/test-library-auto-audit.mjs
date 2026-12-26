@@ -329,9 +329,119 @@ async function testBatchRunnerRehearsal() {
   }
 }
 
+async function testRecursiveMultiExtDiffAndL1L2() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vreconder-audit-rec-'));
+  try {
+    const subDir = path.join(tmpDir, 'nested');
+    const hiddenDir = path.join(tmpDir, '.hidden');
+    fs.mkdirSync(subDir);
+    fs.mkdirSync(hiddenDir);
+
+    const fMp4 = path.join(tmpDir, 'a_root.mp4');
+    const fMkv = path.join(subDir, 'b_sub.mkv');
+    const fMov = path.join(subDir, 'c_unreadable.mov');
+    const fDeriv = path.join(subDir, 'd_HVC1_TEST.mp4');
+    const fHidden = path.join(hiddenDir, '.dotfile');
+    const fTxt = path.join(tmpDir, 'notes.txt');
+    const fGone = path.join(tmpDir, 'removed_old.mp4');
+    const fGoneDeriv = path.join(tmpDir, 'removed_HVC1_TEST.mp4');
+    const fOtherRoot = path.join('X:\\OtherLib', 'other.mp4');
+
+    fs.writeFileSync(fMp4, '1234');
+    fs.writeFileSync(fMkv, '56789');
+    fs.writeFileSync(fMov, 'mov');
+    fs.writeFileSync(fDeriv, 'drv');
+    fs.writeFileSync(fHidden, 'hid');
+    fs.writeFileSync(fTxt, 'txt');
+
+    const stMp4 = fs.statSync(fMp4);
+    const stMkv = fs.statSync(fMkv);
+    const baseTime = 1700000000000;
+    const factsCache = {};
+    const fpMp4 = addEntry(factsCache, fMp4, stMp4.size, stMp4.mtimeMs, makeFacts({ video: { codecTag: 'hvc1' } }));
+    addEntry(factsCache, fGone, 500, baseTime, makeFacts({ video: { codecTag: 'hvc1' } }));
+    addEntry(factsCache, fGoneDeriv, 200, baseTime, makeFacts({ video: { codecTag: 'hvc1' } }));
+    addEntry(factsCache, fOtherRoot, 900, baseTime, makeFacts({ video: { codecTag: 'hvc1' } }));
+
+    // L1-only probe cache (NO L2 evidence!)
+    const probeL1 = new DeviceProbeCache(path.join(tmpDir, 'probe_l1.json'));
+    const fpMkv = addEntry(factsCache, fMkv, stMkv.size, stMkv.mtimeMs, makeFacts({ video: { codecTag: 'hev1', profile: 'Main 10', bitDepth: 10, pixFmt: 'yuv420p10le' } }));
+    probeL1.set(fpMkv, { videoWidth: 4320, videoHeight: 2160, rvfcFrameCount: 2 }, 'safari-ios', POLICY_VERSION);
+
+    const realReaddir = fs.readdirSync;
+    const realStat = fs.statSync;
+    const reportL1 = runLibraryAutoAudit({
+      rootDir: tmpDir,
+      factsCache,
+      probeCache: probeL1,
+      readdirFn: (dir, opts) => {
+        if (dir === hiddenDir) {
+          const err = new Error('EACCES');
+          err.code = 'EACCES';
+          throw err;
+        }
+        return realReaddir(dir, opts);
+      },
+      statFn: (p) => {
+        if (p === fMov) {
+          const err = new Error('EPERM');
+          err.code = 'EPERM';
+          throw err;
+        }
+        return realStat(p);
+      }
+    });
+
+    assert.equal(reportL1.scan.subdirectories, 2, 'Must count nested + .hidden subdirs');
+    assert.equal(reportL1.scan.maxDepth, 1);
+    assert.equal(reportL1.scan.filesInSubdirs, 3, 'nested has mkv, mov, derivative');
+    assert.equal(reportL1.scan.videoExtensionCounts['.mp4'], 2);
+    assert.equal(reportL1.scan.videoExtensionCounts['.mkv'], 1);
+    assert.equal(reportL1.scan.videoExtensionCounts['.mov'], 1);
+    assert.equal(reportL1.scan.nonVideoExtensionCounts['.txt'], 1);
+    assert.equal(reportL1.scan.readErrors.length, 1, 'Unreadable dir must be recorded, not crash');
+    assert.equal(reportL1.scan.readErrors[0].code, 'EACCES');
+    assert.equal(reportL1.statErrors, 1, 'Unreadable file stat must be recorded, not crash');
+    assert.equal(reportL1.derivativesExcluded, 1);
+
+    // Bidirectional Render-scoped cache diff
+    assert.equal(reportL1.cacheDiff.cacheTotalEntries, 5);
+    assert.equal(reportL1.cacheDiff.cacheScopedEntries, 4);
+    assert.equal(reportL1.cacheDiff.cacheOtherRootsCount, 1);
+    assert.equal(reportL1.cacheDiff.matched, 2);
+    assert.equal(reportL1.cacheDiff.cacheOnly, 2);
+    assert.equal(reportL1.cacheDiff.cacheOnlyDerivatives, 1);
+    assert.equal(reportL1.cacheDiff.diskOnlyVideo, 0);
+
+    // Distinct L1 vs L2 metrics (no fake L2 from L1!)
+    assert.equal(reportL1.metrics.scanned, 2);
+    assert.equal(reportL1.metrics.staticAdmitted, 1);
+    assert.equal(reportL1.metrics.l1Passed, 1);
+    assert.equal(reportL1.metrics.l2Passed, 0);
+    assert.equal(reportL1.metrics.l2Status, 'NO_L2_EVIDENCE_YET');
+    assert.equal(reportL1.metrics.failed, 0);
+    assert.equal(reportL1.metrics.unknown, 1, 'Unreadable file counted as unknown');
+
+    // Now test real L2 evidence + probe failure distinction
+    const probeL2 = new DeviceProbeCache(path.join(tmpDir, 'probe_l2.json'));
+    probeL2.set(fpMkv, { l1Verdict: 'L1_PASS', l2Verdict: 'L2_PASS', sustainedPlaySec: 5.2, seekRecovered: true }, 'safari-ios', POLICY_VERSION);
+    probeL2.set(fpMp4, { l1Verdict: 'L1_FAIL', failureCategory: 'DECODE_ERROR' }, 'safari-ios', POLICY_VERSION);
+    const reportL2 = runLibraryAutoAudit({ rootDir: tmpDir, factsCache, probeCache: probeL2, statFn: realStat });
+    assert.equal(reportL2.metrics.l1Passed, 1);
+    assert.equal(reportL2.metrics.l2Passed, 1);
+    assert.equal(reportL2.metrics.l2Status, 'EVIDENCE_PRESENT');
+    assert.equal(reportL2.metrics.failed, 1);
+
+    console.log('[PASS] Recursive multi-ext walk, unreadable/hidden handling, bidirectional diff, and L1/L2 metric separation');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   await testClosedAccountingAndSanitization();
   await testBatchRunnerRehearsal();
+  await testRecursiveMultiExtDiffAndL1L2();
   console.log('[ALL PASS] test-library-auto-audit.mjs');
 }
 

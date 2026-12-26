@@ -33,6 +33,11 @@ export const AuditCategory = {
   CACHE_MISS_OR_DRIFT: 'CACHE_MISS_OR_DRIFT'
 };
 
+export const VIDEO_EXTENSIONS = new Set([
+  '.mp4', '.mkv', '.webm', '.mov', '.avi', '.m4v', '.ts', '.wmv',
+  '.flv', '.mpg', '.mpeg', '.mts', '.m2ts', '.3gp', '.ogv'
+]);
+
 const DEFAULT_THROUGHPUT_BYTES_PER_SEC = 250 * 1024 * 1024; // conservative 250 MB/s stream-copy
 const DEFAULT_PER_FILE_OVERHEAD_SEC = 2;
 
@@ -52,12 +57,18 @@ function formatMiB(bytes) {
   return Number((bytes / (1024 * 1024)).toFixed(2));
 }
 
-function hasVerifiedPassVideo(probeCache, fingerprintId, clientFamily = 'safari-ios') {
-  if (!probeCache || !fingerprintId) return false;
+function getProbeEvidence(probeCache, fingerprintId, clientFamily = 'safari-ios') {
+  if (!probeCache || !fingerprintId) return { hasL1Pass: false, hasL2Pass: false, hasFail: false };
   const cached = probeCache.get(fingerprintId, clientFamily, POLICY_VERSION);
-  if (!cached || !cached.result) return false;
-  const r = cached.result;
-  return r.videoWidth > 0 && r.videoHeight > 0 && ((r.rvfcFrameCount || 0) > 0 || (r.rVFC || 0) > 0);
+  const r = cached?.result;
+  if (!r) return { hasL1Pass: false, hasL2Pass: false, hasFail: false };
+  const hasL1Pass = r.l1Verdict === 'L1_PASS' ||
+    (r.videoWidth > 0 && r.videoHeight > 0 && ((r.rvfcFrameCount || 0) > 0 || (r.rVFC || 0) > 0));
+  const hasL2Pass = r.l2Verdict === 'L2_PASS' ||
+    (Number(r.sustainedPlaySec) > 0 && r.seekRecovered === true);
+  const hasFail = r.l1Verdict === 'L1_FAIL' || r.l2Verdict === 'L2_FAIL' ||
+    r.verdict === 'FAIL' || r.canPlay === false || Boolean(r.failureCategory);
+  return { hasL1Pass, hasL2Pass, hasFail };
 }
 
 function buildEnvelopeKey(facts) {
@@ -97,109 +108,94 @@ export function classifyAuditAsset({ filePath, facts, hasPassVideo = false, ext 
   const isMain10 = v.profile === 'Main 10' || v.bitDepth === 10;
 
   if (decision.classification === IntakeClassification.READY_DIRECT) {
-    return {
-      category: AuditCategory.NO_REPAIR_NEEDED,
-      subType: 'STATIC_DIRECT',
-      policy: decision.matchedPolicy || null,
-      bucketId: decision.matchedEnvelopeId || null,
-      note: 'Compatible for direct playback under static/certified policy'
-    };
+    return { category: AuditCategory.NO_REPAIR_NEEDED, subType: 'STATIC_DIRECT', policy: decision.matchedPolicy || null, bucketId: decision.matchedEnvelopeId || null, note: 'Compatible for direct playback under static/certified policy' };
   }
-
   if (hasPassVideo) {
-    return {
-      category: AuditCategory.NO_REPAIR_NEEDED,
-      subType: 'BRIDGED_PASS_VIDEO',
-      policy: 'cached-device-probe-positive',
-      bucketId: decision.matchedEnvelopeId || null,
-      note: 'Verified positive video playback via cached device probe'
-    };
+    return { category: AuditCategory.NO_REPAIR_NEEDED, subType: 'BRIDGED_PASS_VIDEO', policy: 'cached-device-probe-positive', bucketId: decision.matchedEnvelopeId || null, note: 'Verified positive video playback via cached device probe' };
   }
-
   if (repairRule && repairRule.status === 'CERTIFIED_FOR_TESTED_ENVELOPE') {
-    return {
-      category: AuditCategory.NEEDS_REPAIR_CERTIFIED_8BIT,
-      subType: 'CERTIFIED_8BIT_STREAMCOPY',
-      ruleId: repairRule.ruleId,
-      bucketId: repairRule.matchedBucket?.bucketId || decision.matchedEnvelopeId || 'UNKNOWN_BUCKET',
-      note: 'Container tag remux candidate (stream-copy compatible; media payload unchanged)'
-    };
+    return { category: AuditCategory.NEEDS_REPAIR_CERTIFIED_8BIT, subType: 'CERTIFIED_8BIT_STREAMCOPY', ruleId: repairRule.ruleId, bucketId: repairRule.matchedBucket?.bucketId || decision.matchedEnvelopeId || 'UNKNOWN_BUCKET', note: 'Container tag remux candidate (stream-copy compatible; media payload unchanged)' };
   }
-
   if (decision.classification === IntakeClassification.NORMALIZATION_CANDIDATE_CERTIFIED && isMain10) {
-    return {
-      category: AuditCategory.NEEDS_DEVICE_PROBE_10BIT,
-      subType: 'MAIN10_PREFLIGHT_ENVELOPE',
-      envelopeKey: buildEnvelopeKey(facts),
-      bucketId: decision.matchedEnvelopeId || null,
-      note: 'Main 10 candidate matching preflight envelope; pending repair-rule promotion'
-    };
+    return { category: AuditCategory.NEEDS_DEVICE_PROBE_10BIT, subType: 'MAIN10_PREFLIGHT_ENVELOPE', envelopeKey: buildEnvelopeKey(facts), bucketId: decision.matchedEnvelopeId || null, note: 'Main 10 candidate matching preflight envelope; pending repair-rule promotion' };
   }
-
   if (decision.classification === IntakeClassification.NEEDS_BUCKET_CERTIFICATION) {
-    return {
-      category: AuditCategory.NEEDS_BUCKET_CERTIFICATION,
-      subType: 'UNCERTIFIED_8BIT_HEV1',
-      envelopeKey: buildEnvelopeKey(facts),
-      bucketId: null,
-      note: 'Uncertified 8-bit hev1 envelope requiring bucket certification'
-    };
+    return { category: AuditCategory.NEEDS_BUCKET_CERTIFICATION, subType: 'UNCERTIFIED_8BIT_HEV1', envelopeKey: buildEnvelopeKey(facts), bucketId: null, note: 'Uncertified 8-bit hev1 envelope requiring bucket certification' };
   }
-
   if (decision.classification === IntakeClassification.UNSUPPORTED_UNKNOWN_FIX) {
-    return {
-      category: AuditCategory.BLOCKED_COMPLEX_TOPOLOGY,
-      subType: buildComplexTopologyKey(facts),
-      bucketId: null,
-      note: 'Complex stream topology excluded from standard stream-copy batch'
-    };
+    return { category: AuditCategory.BLOCKED_COMPLEX_TOPOLOGY, subType: buildComplexTopologyKey(facts), bucketId: null, note: 'Complex stream topology excluded from standard stream-copy batch' };
   }
-
   if (decision.classification === IntakeClassification.NEEDS_DEVICE_PROBE) {
-    return {
-      category: AuditCategory.NEEDS_DEVICE_PROBE_HISTORICAL_INCOMPLETE,
-      subType: isMain10 ? 'MAIN10_UNCERTIFIED_ENVELOPE' : 'INCOMPLETE_OR_UNCERTIFIED_FACTS',
-      envelopeKey: buildEnvelopeKey(facts),
-      bucketId: null,
-      note: 'Requires target device probe before admission or repair authorization'
-    };
+    return { category: AuditCategory.NEEDS_DEVICE_PROBE_HISTORICAL_INCOMPLETE, subType: isMain10 ? 'MAIN10_UNCERTIFIED_ENVELOPE' : 'INCOMPLETE_OR_UNCERTIFIED_FACTS', envelopeKey: buildEnvelopeKey(facts), bucketId: null, note: 'Requires target device probe before admission or repair authorization' };
   }
-
-  return {
-    category: AuditCategory.NEEDS_DEVICE_PROBE_HISTORICAL_INCOMPLETE,
-    subType: decision.classification || 'UNCLASSIFIED',
-    envelopeKey: buildEnvelopeKey(facts),
-    bucketId: null,
-    note: 'Fail-closed routing for uncertified media'
-  };
+  return { category: AuditCategory.NEEDS_DEVICE_PROBE_HISTORICAL_INCOMPLETE, subType: decision.classification || 'UNCLASSIFIED', envelopeKey: buildEnvelopeKey(facts), bucketId: null, note: 'Fail-closed routing for uncertified media' };
 }
 
-function collectMp4Files(rootDir) {
-  const results = [];
-  if (!rootDir || !fs.existsSync(rootDir)) return results;
-  function walk(dir) {
-    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+export function scanDirectoryRecursive(rootDir, { readdirFn = fs.readdirSync } = {}) {
+  const videoFiles = [];
+  const meta = {
+    subdirectories: 0, maxDepth: 0, totalFiles: 0, filesInSubdirs: 0,
+    videoFilesCount: 0, nonVideoCount: 0, hiddenFiles: 0, symlinks: 0,
+    readErrors: [], allExtensionCounts: {}, videoExtensionCounts: {},
+    nonVideoExtensionCounts: {}, hiddenExtensionCounts: {}
+  };
+  if (!rootDir || !fs.existsSync(rootDir)) return { videoFiles, meta };
+
+  const inc = (obj, k) => { obj[k] = (obj[k] || 0) + 1; };
+  function walk(dir, depth, parentHidden) {
+    let entries;
+    try {
+      entries = readdirFn(dir, { withFileTypes: true });
+    } catch (err) {
+      meta.readErrors.push({ depth, code: err?.code || 'READ_ERROR' });
+      return;
+    }
+    for (const ent of entries) {
       const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) walk(full);
-      else if (ent.isFile() && path.extname(ent.name).toLowerCase() === '.mp4') {
-        results.push(full);
+      const isHidden = parentHidden || ent.name.startsWith('.');
+      if (ent.isSymbolicLink?.()) meta.symlinks++;
+      if (ent.isDirectory()) {
+        meta.subdirectories++;
+        if (depth + 1 > meta.maxDepth) meta.maxDepth = depth + 1;
+        walk(full, depth + 1, isHidden);
+      } else if (ent.isFile()) {
+        const ext = path.extname(ent.name).toLowerCase() || '<none>';
+        meta.totalFiles++;
+        if (depth > 0) meta.filesInSubdirs++;
+        if (isHidden) { meta.hiddenFiles++; inc(meta.hiddenExtensionCounts, ext); }
+        inc(meta.allExtensionCounts, ext);
+        if (VIDEO_EXTENSIONS.has(ext)) {
+          meta.videoFilesCount++;
+          inc(meta.videoExtensionCounts, ext);
+          videoFiles.push(full);
+        } else {
+          meta.nonVideoCount++;
+          inc(meta.nonVideoExtensionCounts, ext);
+        }
       }
     }
   }
-  walk(rootDir);
-  results.sort();
-  return results;
+  walk(rootDir, 0, false);
+  videoFiles.sort();
+  return { videoFiles, meta };
 }
 
-function indexFactsCacheByPath(factsCache) {
+function indexFactsCacheByPath(factsCache, rootDir) {
   const byPath = new Map();
+  const rootNorm = rootDir ? path.normalize(path.resolve(rootDir)).toLowerCase() : null;
+  const rootPrefix = rootNorm ? (rootNorm.endsWith(path.sep) ? rootNorm : rootNorm + path.sep) : null;
+  let cacheTotalEntries = 0;
+  let cacheOtherRootsCount = 0;
+  let cacheWithoutPathCount = 0;
   for (const [fpId, entry] of Object.entries(factsCache || {})) {
+    cacheTotalEntries++;
     const cp = entry?.fingerprint?.canonicalPath;
-    if (cp) {
-      byPath.set(path.normalize(path.resolve(cp)).toLowerCase(), { fpId, entry });
-    }
+    if (!cp) { cacheWithoutPathCount++; continue; }
+    const norm = path.normalize(path.resolve(cp)).toLowerCase();
+    if (rootPrefix && !norm.startsWith(rootPrefix)) { cacheOtherRootsCount++; continue; }
+    byPath.set(norm, { fpId, entry });
   }
-  return byPath;
+  return { byPath, cacheTotalEntries, cacheOtherRootsCount, cacheWithoutPathCount };
 }
 
 /**
@@ -322,6 +318,7 @@ export function runLibraryAutoAudit(options = {}) {
     backupDir = null,
     clientFamily = 'safari-ios',
     statFn = fs.statSync,
+    readdirFn = fs.readdirSync,
     getFreeSpaceFn = getDiskFreeSpace
   } = options;
 
@@ -332,8 +329,12 @@ export function runLibraryAutoAudit(options = {}) {
     ? new DeviceProbeCache(deviceProbeCachePath)
     : null);
 
-  const byPath = indexFactsCacheByPath(loadedFacts);
-  const allFiles = Array.isArray(injectedFiles) ? injectedFiles : collectMp4Files(rootDir);
+  const { byPath, cacheTotalEntries, cacheOtherRootsCount, cacheWithoutPathCount } = indexFactsCacheByPath(loadedFacts, rootDir);
+  const scanned = Array.isArray(injectedFiles)
+    ? { videoFiles: injectedFiles, meta: null }
+    : scanDirectoryRecursive(rootDir, { readdirFn });
+  const allFiles = scanned.videoFiles;
+  const inc = (obj, k) => { obj[k] = (obj[k] || 0) + 1; };
 
   const counts = {
     NO_REPAIR_NEEDED: 0,
@@ -350,23 +351,38 @@ export function runLibraryAutoAudit(options = {}) {
   const bucketCertEnvelopes = {};
   const historicalIncompleteBreakdown = {};
   const certifiedItems = [];
-
+  const diskOnlyByExt = {};
   const seenFingerprints = new Set();
+  const seenDiskPaths = new Set();
   let derivativesExcluded = 0;
   let duplicateFingerprints = 0;
   let cacheHits = 0;
   let cacheMisses = 0;
   let driftCount = 0;
+  let statErrors = 0;
+  let l1Passed = 0;
+  let l2Passed = 0;
+  let probeFailed = 0;
+  let unknownPlayback = 0;
 
   for (const item of allFiles) {
     const filePath = typeof item === 'string' ? item : item.filePath;
+    const ext = path.extname(filePath).toLowerCase() || '<none>';
     if (isDerivativeFile(filePath)) {
       derivativesExcluded++;
       continue;
     }
 
-    const stat = typeof item === 'object' && item.stat ? item.stat : statFn(filePath);
     const canonicalPath = path.normalize(path.resolve(filePath));
+    seenDiskPaths.add(canonicalPath.toLowerCase());
+    let stat;
+    try {
+      stat = typeof item === 'object' && item.stat ? item.stat : statFn(filePath);
+    } catch {
+      statErrors++;
+      unknownPlayback++;
+      continue;
+    }
     const mtimeMs = Math.floor(stat.mtimeMs);
     const fingerprintId = computeFingerprintId(canonicalPath, stat.size, mtimeMs);
 
@@ -389,28 +405,38 @@ export function runLibraryAutoAudit(options = {}) {
         } else {
           driftCount++;
           counts.CACHE_MISS_OR_DRIFT++;
+          unknownPlayback++;
           continue;
         }
       } else {
         cacheMisses++;
+        inc(diskOnlyByExt, ext);
         counts.CACHE_MISS_OR_DRIFT++;
+        unknownPlayback++;
         continue;
       }
     }
 
-    const passVideo = hasVerifiedPassVideo(loadedProbeCache, fingerprintId, clientFamily);
+    const ev = getProbeEvidence(loadedProbeCache, fingerprintId, clientFamily);
+    if (ev.hasL1Pass) l1Passed++;
+    if (ev.hasL2Pass) l2Passed++;
+    if (ev.hasFail) probeFailed++;
+
     const classified = classifyAuditAsset({
       filePath,
       facts,
-      hasPassVideo: passVideo,
-      ext: path.extname(filePath).toLowerCase()
+      hasPassVideo: ev.hasL1Pass,
+      ext
     });
 
     counts[classified.category]++;
     if (classified.category === AuditCategory.NO_REPAIR_NEEDED) {
       if (classified.subType === 'STATIC_DIRECT') noRepairBreakdown.staticDirect++;
       else noRepairBreakdown.bridgedPassVideo++;
-    } else if (classified.category === AuditCategory.NEEDS_REPAIR_CERTIFIED_8BIT) {
+    } else if (!ev.hasL1Pass && !ev.hasL2Pass && !ev.hasFail) {
+      unknownPlayback++;
+    }
+    if (classified.category === AuditCategory.NEEDS_REPAIR_CERTIFIED_8BIT) {
       certifiedItems.push({
         fingerprintId,
         bucketId: classified.bucketId,
@@ -428,6 +454,18 @@ export function runLibraryAutoAudit(options = {}) {
     }
   }
 
+  let cacheOnly = 0;
+  let cacheOnlyDerivatives = 0;
+  const cacheOnlyByExt = {};
+  for (const [normPath, { entry }] of byPath.entries()) {
+    if (!seenDiskPaths.has(normPath)) {
+      cacheOnly++;
+      const cp = entry?.fingerprint?.canonicalPath || normPath;
+      if (isDerivativeFile(cp)) cacheOnlyDerivatives++;
+      inc(cacheOnlyByExt, path.extname(cp).toLowerCase() || '<none>');
+    }
+  }
+
   const uniqueLogicalCount = seenFingerprints.size;
   const targetFreeBytes = rootDir && fs.existsSync(rootDir) ? getFreeSpaceFn(rootDir) : -1;
   const backupRoot = backupDir || null;
@@ -435,6 +473,7 @@ export function runLibraryAutoAudit(options = {}) {
   const backupFreeBytes = backupDriveLabel && fs.existsSync(backupDriveLabel)
     ? getFreeSpaceFn(backupDriveLabel)
     : -1;
+  const classifiedCount = uniqueLogicalCount - counts.CACHE_MISS_OR_DRIFT;
 
   const summary = {
     generatedAt: new Date().toISOString(),
@@ -442,10 +481,36 @@ export function runLibraryAutoAudit(options = {}) {
     totalDiscoveredFiles: allFiles.length,
     derivativesExcluded,
     duplicateFingerprints,
+    statErrors,
     uniqueLogicalCount,
     cacheHits,
     cacheMisses,
     driftCount,
+    scan: scanned.meta,
+    cacheDiff: {
+      cacheTotalEntries,
+      cacheScopedEntries: byPath.size,
+      cacheOtherRootsCount,
+      cacheWithoutPathCount,
+      matched: cacheHits,
+      drifted: driftCount,
+      diskOnlyVideo: cacheMisses,
+      diskOnlyByExt,
+      cacheOnly,
+      cacheOnlyDerivatives,
+      cacheOnlyByExt
+    },
+    metrics: {
+      scanned: uniqueLogicalCount,
+      classificationCoverage: `${classifiedCount}/${uniqueLogicalCount}`,
+      staticAdmitted: noRepairBreakdown.staticDirect,
+      l1Passed,
+      l2Passed,
+      l2Status: l2Passed > 0 ? 'EVIDENCE_PRESENT' : 'NO_L2_EVIDENCE_YET',
+      failed: probeFailed,
+      unknown: unknownPlayback,
+      note: 'classificationCoverage measures static rule bucketing only; it is NOT playback success rate.'
+    },
     counts,
     noRepairBreakdown,
     main10Envelopes,
