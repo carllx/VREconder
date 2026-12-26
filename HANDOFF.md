@@ -1,3 +1,32 @@
+# VREconder 项目进度与需求索引
+
+2026-12-26 · 功能基线 [3aa535f](https://github.com/carllx/VREconder/commit/3aa535f62c53ae0c20d3ed575b90ba681ac4cee9) · 活动分支 `feat/issue-34-render-usability-v0.1`。接手先核对远端、实际运行版本和最新用户反馈。以下为定位线索，授权以用户明确决定为准。
+
+## 当前目标和下一步
+
+让 iPhone Safari 用户在头显内持续观看、拖动、听到声音、用手柄切片，坏片也能跳过。以新增可正常观看的原片数衡量恢复效果。以下本机数字和测试均来自 IDE 报告。
+
+1. **先做真机验证**。Render 619 部已盘点，238 部获准入，另有 48 部 8-bit 候选、265 部 10-bit 待测、10 部历史证据不足、5 部规格未认证、53 部复杂媒体。85 部有首帧证据（与准入重叠），本次缓存持续播放及拖动通过数为 0。保留既往失败记录，未验证不算通过或失败。
+   - IDE 核对隔离、证书、授权范围和缓存内容完整性。曾发生测试写入正式缓存，IDE 报告已恢复，仅有文件长度不能证明内容一致。16 项（10+6）两批的合成 HTTP 测试通过，尚缺 Safari 实机结果。核实启动入口能取到正确媒体、断点恢复和结果隔离，按已有授权准备入口，凭据只在本机显示。用户一次集中操作，另用正常播放器抽验修复副本的声音、佩戴和手柄，已有有效反馈勿重测。抽样不能外推全部。
+2. **并行补齐实际接入**。增量入库和内容身份模块已做隔离测试，受控服务尚未默认接入。验证真实 Controller 选目录、下载完成、下次刷新、重启、改名移动后历史与偏好连续性。未变文件复用缓存。重封装仍判新资产，先定显式关联和回滚，重编码与剪辑不自动继承。续播位置待验证。
+3. **主目录归位与恢复**。维护窗口另行授权。先核对启动依赖、证书、备份与恢复；停写后做一致性备份。优先在临时树干净且已保存时 detach 释放分支，保留回滚树至主目录复验成功。先提报 3–5 部匹配样本、跨盘备份空间及还原证据。真实替换、清理副本、删除工作树和合并各自按授权进行。不得整批放行。
+4. **设计由 Browser Lead 牵头**。复用 [访谈决策与设计记录](docs/design/iphone-playlist-and-auto-classification.md)，先对照下表；确认后将决定、验收条件与证据回填对应 Issue。原型、权重、图片来源未定。生产 Stash 接入仍待证据。
+
+## 需求入口
+
+| 关注点 | GitHub 记录与边界 |
+|---|---|
+| 全局路线 | [#1](https://github.com/carllx/VREconder/issues/1) 总图，记录优先级变化 |
+| 头显内浏览 | [#16](https://github.com/carllx/VREconder/issues/16) 主设计，演员头像、作品封面、无图占位、选择与返回；[#8](https://github.com/carllx/VREconder/issues/8) [#9](https://github.com/carllx/VREconder/issues/9) [#15](https://github.com/carllx/VREconder/issues/15) 手柄与无手柄交互；[#31](https://github.com/carllx/VREconder/issues/31) 佩戴体验 |
+| 观看与推荐 | [#34](https://github.com/carllx/VREconder/issues/34) 访谈与目标、[#35](https://github.com/carllx/VREconder/issues/35) 队列。新鲜感优先，默认均衡，支持久未看、低频、常看、收藏筛选。收藏默认有效次数升序；取消点赞；不喜欢排除自动播放，可手动找回且保留收藏。未知与零次分开，播放中顺序冻结 |
+| 演员与作品 | [#33](https://github.com/carllx/VREconder/issues/33) 元数据来源。头像绑定演员、封面绑定作品。当前、拍摄、发行年龄分别计算，缺日期留未知 |
+| 目录和身份 | [#19](https://github.com/carllx/VREconder/issues/19) [#36](https://github.com/carllx/VREconder/issues/36) 发现范围；[#18](https://github.com/carllx/VREconder/issues/18) [#30](https://github.com/carllx/VREconder/issues/30) 文件、作品、位置、映射分别管理；[#29](https://github.com/carllx/VREconder/issues/29) 权限与证据 |
+| 兼容与复用 | [#22](https://github.com/carllx/VREconder/issues/22) 未来输出；已关闭的 [#21](https://github.com/carllx/VREconder/issues/21) [#26](https://github.com/carllx/VREconder/issues/26) [#23](https://github.com/carllx/VREconder/issues/23) 供修复、探测、失败切集追溯。新经验同步到知识库、规则与回归测试 |
+
+## 历史快照（以下内容已归档）
+
+下文的 VERIFIED、PID、端口、分支、步骤仅描述旧会话。不得直接照旧 PID 停服、移除工作树或按旧计划执行写入。
+
 # VREconder Session Handoff Document
 
 > **Last Updated**: 2026-12-26 (Phase 1 Worktree Convergence Complete)  
