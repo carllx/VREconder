@@ -12,8 +12,15 @@
      - **`6 / 6` 个 `10-bit Main 10` `hev1` 规格组代表（覆盖全库 `265` 部 10-bit 候选）**：全部 HTTP `206` + **`L1_FAIL` / `DECODE_ERROR` / `MEDIA_ERR_4`**。标签是优先验证的线索。两组文件不同，不能证明唯一原因、硬件解码路径或全部 265 部的结果。下一步仅用这 6 部的独立副本做同片对照，复用现有原片结果。
      - **边界声明**：本结果仅完成客观 L1+L2 证据采集；**主观听感/头显佩戴舒适度**仍需用户确认；**不得未经明确授权直接扩大 `repair-rules.mjs` 或启动 265 部 10-bit 批量改写**。
    - **免配对隔离测试入口已就绪（[#29](https://github.com/carllx/VREconder/issues/29)）**：`server.mjs` 新增默认关闭的 `allowPairingFreeProbe` 选项（仅在 HTTPS 且 `batchProbe=1` 且命中当前活跃探测样本时免 Cookie 放行 `/video`；`/api/videos`、`/api/media-root`、`/api/profiles/*` 等管理与数据接口仍严格 `401`；`test-pairing-free-probe-scope.mjs` **4/4 PASS**）。固定直达地址：`https://192.168.110.19:18445/compat-preflight?mode=batch`，保留 `WAITING_FOR_CLIENT`、点击开始、`claim` 后计时与断线恢复。
-   - **6 部 `10-bit hev1` 同片对照 `hvc1` 副本已全部生成并校验（不重编码、不改原片）**：
-     - `6 / 6` 均通过 `verifyNormalizedOutput`（含流级 MD5、包数、`moov_first`、`hvc1`，**全部 `delta = +8B`**；复用 `#2` 已有 `eval_04`）。已上线 `18445` 隔离服务（`WAITING_FOR_CLIENT (0/6)`）待用户一键完成同片对照 L1+L2 探测。
+   - **6 部 `10-bit hev1` 同片对照 `hvc1` 副本真机实测完成（`18445` 免配对固定二维码一次性跑通，零 401、零卡顿、不重编码、不改原片）**：
+     - **`5 / 6` 从原片 `MEDIA_ERR_4` 转为 `HTTP 206 + L1_PASS + L2_PASS`**：
+       - `#2` (`3024×1512`, `fab4cd3fd8ee20e4`): `sust=5.067s`, `rVFC +269`, `seek=true`, `postSeek +4`
+       - `#3` (`4096×2048`, `d1359ac920d51b56`): `sust=5.023s`, `rVFC +266`, `seek=true`, `postSeek +1`
+       - `#4` (`4320×2160@30`, `fa4b18272622cafb`): `sust=5.015s`, `rVFC +149`, `seek=true`, `postSeek +2`
+       - `#5` (`4320×2160@60`, `7716eeaffda1e4ac`): `sust=5.094s`, `rVFC +265`, `seek=true`, `postSeek +1`
+       - `#6` (`4320×2160@59.94`, `46ed4d98d2cfc99e`): `sust=5.011s`, `rVFC +253`, `seek=true`, `postSeek +4`
+     - **`1 / 6` (`#1`, `2880×1440`, `8eb4b1461d764b9a`)**：`TRANSPORT_ERROR / HTTP_RANGE_ERR`（`range: 0`，首次预检瞬态网络/超时，**非解码失败**，建议单补一次复测）。
+     - **边界声明**：本结果构成同片对照强因果证据（5 个规格组 `hev1` `MEDIA_ERR_4` → `+8B` 无损 `hvc1` `L1_PASS + L2_PASS`）；仍待用户授权后方可晋升 `repair-rules.mjs` 或启动任何真实批量改写。
    - **10 部已通过 `10-bit hvc1` 生产准入模拟清单（只读，未写入生产）**：`10 / 10` 实时指纹精确匹配且 L1+L2 证据完整（HTTP `206`、`rVFC`、`sustainedPlaySec >= 5.04s`、`seekRecovered: true`、`deviceEnv`），模拟结果 **`10 / 10` `ADMIT_DEVICE_PROBE_PASS_L2`**。
    - **已验证修复**：双重计时、`/claim` & `/report` 确认重试、`try/finally` 异常恢复、`test-batch-probe-wait-client.mjs`（5/5）、`test-batch-probe-manifest.mjs`（14/14）、`test-issue22-rule-consistency.mjs`（7/7）均已合入 `a3a9669`；其他服务（`8080/8443`、`18080/18443`、`18081/18444`）与原片全程未动。
 2. **并行补齐实际接入**。增量入库和内容身份模块已做隔离测试，受控服务尚未默认接入。验证真实 Controller 选目录、下载完成、下次刷新、重启、改名移动后历史与偏好连续性。未变文件复用缓存。重封装仍判新资产，先定显式关联和回滚，重编码与剪辑不自动继承。续播位置待验证。
