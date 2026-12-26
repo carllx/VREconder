@@ -63,7 +63,14 @@ function renderPairingHtml() {
       try {
         const res = await fetch('/api/pairing/exchange', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
         const data = await res.json().catch(() => ({}));
-        if (res.ok && data.paired) { st.className = 'status ok'; st.textContent = '✅ Paired! Redirecting to player...'; window.location.replace('/'); return; }
+        if (res.ok && data.paired) {
+          const nextParam = new URLSearchParams(window.location.search).get('next');
+          const safeNext = (nextParam && nextParam.startsWith('/') && !nextParam.startsWith('//')) ? nextParam : '/';
+          st.className = 'status ok';
+          st.textContent = '✅ Paired! Redirecting...';
+          window.location.replace(safeNext);
+          return;
+        }
         st.className = 'status err'; st.textContent = ERR_MSG[data.error] || data.error || ('Pairing failed (' + res.status + ')');
       } catch (err) { st.className = 'status err'; st.textContent = err.message || 'Network error'; }
       inFlight = false; btn.disabled = false;
