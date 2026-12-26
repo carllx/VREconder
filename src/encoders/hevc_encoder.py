@@ -225,6 +225,7 @@ class HEVCEncoder(BaseEncoder):
         
         # Create output directory
         output_file.parent.mkdir(parents=True, exist_ok=True)
+        output_existed_before = output_file.exists()
         
         # Build FFmpeg command
         cmd = self._build_ffmpeg_command(
@@ -244,7 +245,14 @@ class HEVCEncoder(BaseEncoder):
             # Verify output
             if output_file.exists() and output_file.stat().st_size > 0:
                 try:
-                    post_output_gate(output_file, require_hvc1=True, require_faststart=True)
+                    post_output_gate(
+                        output_file,
+                        require_hvc1=True,
+                        require_faststart=True,
+                        remove_on_failure=True,
+                        source_paths=[input_file],
+                        existed_before=output_existed_before,
+                    )
                 except MediaGateError as e:
                     self.logger.error(f"[ERROR] Post-output gate failed: {e}")
                     return False

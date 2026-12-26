@@ -214,6 +214,106 @@ class TestMediaGate(unittest.TestCase):
         with self.assertRaises(MediaGateError) as ctx:
             post_output_gate(mp4, require_hvc1=True, require_faststart=True)
         self.assertIn("bin_data", str(ctx.exception))
+        self.assertTrue(mp4.exists())
+
+    @patch("src.utils.media_gate.subprocess.run")
+    def test_post_output_gate_remove_on_failure_blocks_bad_output_release(self, mock_run):
+        for name, moov_first, tag, bin_data in [
+            ("drop_hev1.mp4", True, "hev1", False),
+            ("drop_mdat.mp4", False, "hvc1", False),
+            ("drop_bindata.mp4", True, "hvc1", True),
+        ]:
+            mp4 = self._write_mp4(name, moov_first=moov_first)
+            mock_run.return_value = MagicMock(
+                stdout=_ffprobe_stdout(codec_name="hevc", codec_tag_string=tag, has_bin_data=bin_data),
+                returncode=0,
+            )
+            with self.assertRaises(MediaGateError):
+                post_output_gate(
+                    mp4,
+                    require_hvc1=True,
+                    require_faststart=True,
+                    remove_on_failure=True,
+                )
+            self.assertFalse(mp4.exists(), f"Failed output {name} must be removed when remove_on_failure=True")
+
+    @patch("src.utils.media_gate.subprocess.run")
+    def test_post_output_gate_never_removes_source_path(self, mock_run):
+        source = self._write_mp4("source_hev1.mp4", moov_first=True)
+        mock_run.return_value = MagicMock(
+            stdout=_ffprobe_stdout(codec_name="hevc", codec_tag_string="hev1"),
+            returncode=0,
+        )
+
+        with self.assertLogs("src.utils.media_gate", level="WARNING") as logs:
+            with self.assertRaises(MediaGateError):
+                post_output_gate(
+                    source,
+                    require_hvc1=True,
+                    require_faststart=True,
+                    remove_on_failure=True,
+                    source_paths=[source],
+                    existed_before=False,
+                )
+        self.assertTrue(source.exists(), "Source media must NEVER be deleted on gate failure")
+        self.assertTrue(any("matches source path" in msg for msg in logs.output))
+
+    @patch("src.utils.media_gate.subprocess.run")
+    def test_post_output_gate_never_removes_preexisting_output(self, mock_run):
+        existing = self._write_mp4("existing_bad.mp4", moov_first=False)
+        source = self._write_mp4("original_source.mp4", moov_first=True)
+        mock_run.return_value = MagicMock(
+            stdout=_ffprobe_stdout(codec_name="hevc", codec_tag_string="hvc1"),
+            returncode=0,
+        )
+
+        with self.assertLogs("src.utils.media_gate", level="WARNING") as logs:
+            with self.assertRaises(MediaGateError):
+                post_output_gate(
+                    existing,
+                    require_hvc1=True,
+                    require_faststart=True,
+                    remove_on_failure=True,
+                    source_paths=[source],
+                    existed_before=True,
+                )
+        self.assertTrue(existing.exists(), "Pre-existing output must NEVER be deleted on gate failure")
+        self.assertTrue(source.exists())
+        self.assertTrue(any("existed_before=True" in msg for msg in logs.output))
+
+    @patch("src.utils.media_gate.subprocess.run")
+    def test_post_output_gate_removes_freshly_created_bad_output(self, mock_run):
+        source = self._write_mp4("orig.mp4", moov_first=True)
+        fresh = self._write_mp4("fresh_bad.mp4", moov_first=False)
+        mock_run.return_value = MagicMock(
+            stdout=_ffprobe_stdout(codec_name="hevc", codec_tag_string="hvc1"),
+            returncode=0,
+        )
+
+        with self.assertRaises(MediaGateError):
+            post_output_gate(
+                fresh,
+                require_hvc1=True,
+                require_faststart=True,
+                remove_on_failure=True,
+                source_paths=[source],
+                existed_before=False,
+            )
+        self.assertFalse(fresh.exists(), "Freshly created bad output should be deleted on failure")
+        self.assertTrue(source.exists())
+
+    def test_post_output_gate_missing_file_with_remove_on_failure(self):
+        missing = self.root / "does_not_exist.mp4"
+        with self.assertRaises(MediaGateError):
+            post_output_gate(
+                missing,
+                require_hvc1=True,
+                require_faststart=True,
+                remove_on_failure=True,
+                source_paths=[missing],
+                existed_before=False,
+            )
+        self.assertFalse(missing.exists())
 
 
 if __name__ == "__main__":

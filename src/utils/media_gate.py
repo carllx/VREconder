@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import struct
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +234,58 @@ def pre_encode_check(
     }
 
 
+def _paths_refer_to_same_file(target: Path, candidate: Path) -> bool:
+    """Return True if target and candidate refer to the same path or file."""
+    target_norm = os.path.normcase(str(target.resolve(strict=False)))
+    candidate_norm = os.path.normcase(str(candidate.resolve(strict=False)))
+    if target_norm == candidate_norm:
+        return True
+    try:
+        if target.exists() and candidate.exists() and os.path.samefile(target, candidate):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _safe_remove_rejected_output(
+    file_path: Path,
+    source_paths: Optional[Iterable[Union[str, Path]]] = None,
+    existed_before: Optional[bool] = None,
+) -> bool:
+    """Safely remove a freshly created rejected output file.
+
+    Refuses to delete if the file existed before this invocation or resolves
+    to any provided source path. Returns True if a file was actually removed.
+    """
+    if existed_before is True:
+        logger.warning(
+            f"Skipping removal of rejected output (existed_before=True): {file_path}"
+        )
+        return False
+
+    if source_paths:
+        for src in source_paths:
+            if src is None:
+                continue
+            src_path = Path(src)
+            if _paths_refer_to_same_file(file_path, src_path):
+                logger.warning(
+                    f"Skipping removal of rejected output (matches source path {src_path}): {file_path}"
+                )
+                return False
+
+    if not file_path.exists():
+        return False
+
+    try:
+        file_path.unlink()
+        return True
+    except OSError as unlink_err:
+        logger.warning(f"Failed to remove rejected output {file_path}: {unlink_err}")
+        return False
+
+
 def post_output_gate(
     output_path: Union[str, Path],
     require_hvc1: bool = True,
@@ -240,9 +293,22 @@ def post_output_gate(
     require_audio: bool = False,
     allow_bin_data: bool = False,
     ffprobe_path: Optional[str] = None,
+    remove_on_failure: bool = False,
+    source_paths: Optional[Iterable[Union[str, Path]]] = None,
+    existed_before: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Fail-closed post-output verification gate for encoded/merged MP4 outputs."""
-    facts = probe_media_facts(output_path, ffprobe_path=ffprobe_path)
+    file_path = Path(output_path)
+    try:
+        facts = probe_media_facts(file_path, ffprobe_path=ffprobe_path)
+    except MediaGateError:
+        if remove_on_failure:
+            _safe_remove_rejected_output(
+                file_path,
+                source_paths=source_paths,
+                existed_before=existed_before,
+            )
+        raise
     errors: List[str] = []
 
     if not facts["video_streams"] or not facts["codec_name"] or facts["width"] <= 0 or facts["height"] <= 0:
@@ -266,6 +332,12 @@ def post_output_gate(
 
     if errors:
         detail = "; ".join(errors)
+        if remove_on_failure:
+            _safe_remove_rejected_output(
+                file_path,
+                source_paths=source_paths,
+                existed_before=existed_before,
+            )
         logger.error(f"Post-output gate failed for {output_path}: {detail}")
         raise MediaGateError(f"Post-output gate failed for {output_path}: {detail}")
 

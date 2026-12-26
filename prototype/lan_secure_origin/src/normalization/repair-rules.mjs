@@ -172,7 +172,7 @@ export const CERTIFIED_REPAIR_RULES = [
     },
     operation: {
       type: 'stream-copy',
-      ffmpegArgs: ['-map', '0', '-c', 'copy', '-tag:v', 'hvc1'],
+      ffmpegArgs: ['-map', '0', '-c', 'copy', '-tag:v', 'hvc1', '-movflags', '+faststart'],
       outputTag: 'hvc1',
       requiresReencoding: false
     },
@@ -208,7 +208,7 @@ export const CERTIFIED_REPAIR_RULES = [
     },
     operation: {
       type: 'stream-copy-chapters',
-      ffmpegArgs: ['-map', '0:v', '-map', '0:a', '-map_chapters', '0', '-c', 'copy', '-tag:v', 'hvc1'],
+      ffmpegArgs: ['-map', '0:v', '-map', '0:a', '-map_chapters', '0', '-c', 'copy', '-tag:v', 'hvc1', '-movflags', '+faststart'],
       outputTag: 'hvc1',
       requiresReencoding: false
     },

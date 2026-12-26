@@ -150,6 +150,10 @@ export class NormalizationJournal {
     const _renameSync = fileOps.renameSync || fs.renameSync;
     const _existsSync = fileOps.existsSync || fs.existsSync;
     const _statSync = fileOps.statSync || fs.statSync;
+    const _copyFileSync = fileOps.copyFileSync || fs.copyFileSync;
+    const _mkdirSync = fileOps.mkdirSync || fs.mkdirSync;
+    const _readFileSync = fileOps.readFileSync || fs.readFileSync;
+    const _writeFileSync = fileOps.writeFileSync || fs.writeFileSync;
 
     let journal;
     try {
@@ -191,6 +195,8 @@ export class NormalizationJournal {
       let action = 'none';
       let recovered = true;
       let targetTerminalState = NormalizationState.FAILED_SAFE;
+      let extraDoneMeta = {};
+      let forceRecoveryRequired = false;
 
       const checkFp = (target, fp) => {
         if (!fp || typeof fp !== 'object' || typeof fp.sizeBytes !== 'number' || typeof fp.mtimeMs !== 'number') {
@@ -208,10 +214,83 @@ export class NormalizationJournal {
       // Case 1: FINAL_VERIFIED or CLEANUP_PENDING
       if (state === NormalizationState.FINAL_VERIFIED || state === NormalizationState.CLEANUP_PENDING) {
         const canonicalMatchesReplacement = checkFp(canonical, replacementFingerprint);
+        const entryMeta = entry.meta || {};
+        const shouldKeepBackup = entryMeta.keepBackup === true || entryMeta.backupRetained === true || Boolean(entryMeta.backupPath);
+        const recordedBackupDir = entryMeta.backupDir ? path.resolve(entryMeta.backupDir) : null;
 
         if (!canonicalMatchesReplacement) {
           action = 'replacement_fingerprint_mismatch_recovery_blocked';
           recovered = false;
+        } else if (shouldKeepBackup) {
+          if (_existsSync(oldPath)) {
+            if (recordedBackupDir) {
+              try {
+                _mkdirSync(recordedBackupDir, { recursive: true });
+                let dest = path.join(recordedBackupDir, `${base}${ext}.vreconder-old`);
+                if (_existsSync(dest)) dest = path.join(recordedBackupDir, `${base}.${Date.now()}${ext}.vreconder-old`);
+                try {
+                  _renameSync(oldPath, dest);
+                } catch (moveErr) {
+                  if (moveErr.code !== 'EXDEV') throw moveErr;
+                  _copyFileSync(oldPath, dest);
+                  _unlinkSync(oldPath);
+                }
+                const manifestPath = path.join(recordedBackupDir, 'backup_manifest.json');
+                let manifest = { version: 1, entries: {} };
+                if (_existsSync(manifestPath)) {
+                  try { manifest = JSON.parse(_readFileSync(manifestPath, 'utf8')); } catch (_) {}
+                }
+                const retainedAt = new Date().toISOString();
+                manifest.entries[canonical] = {
+                  originalPath: canonical,
+                  backupPath: dest,
+                  initialFingerprint: recordedFingerprint,
+                  replacementFingerprint,
+                  retainedAt
+                };
+                const tmp = `${manifestPath}.tmp`;
+                _writeFileSync(tmp, JSON.stringify(manifest, null, 2), 'utf8');
+                _renameSync(tmp, manifestPath);
+                action = 'finalized_verified_canonical_retained_backup_dir';
+                extraDoneMeta = {
+                  backupRetained: true,
+                  backupPath: dest,
+                  backupDir: recordedBackupDir,
+                  ...(recordedFingerprint ? { backupFingerprint: recordedFingerprint } : {})
+                };
+              } catch (e) {
+                action = `failed_retain_backup: ${e.message}`;
+                recovered = false;
+                forceRecoveryRequired = true;
+              }
+            } else {
+              action = 'finalized_verified_canonical_retained_old_alongside';
+              extraDoneMeta = {
+                backupRetained: true,
+                backupPath: oldPath,
+                ...(recordedFingerprint ? { backupFingerprint: recordedFingerprint } : {})
+              };
+            }
+          } else if (entryMeta.backupPath) {
+            if (_existsSync(entryMeta.backupPath)) {
+              action = 'finalized_verified_canonical_backup_already_retained';
+              extraDoneMeta = {
+                backupRetained: true,
+                backupPath: entryMeta.backupPath,
+                ...(recordedBackupDir ? { backupDir: recordedBackupDir } : {}),
+                ...(recordedFingerprint ? { backupFingerprint: recordedFingerprint } : {})
+              };
+            } else {
+              action = 'retained_backup_missing_recovery_blocked';
+              recovered = false;
+              forceRecoveryRequired = true;
+            }
+          } else {
+            action = 'finalized_verified_canonical_intact';
+          }
+          if (recovered) {
+            targetTerminalState = NormalizationState.DONE;
+          }
         } else {
           if (_existsSync(oldPath)) {
             try {
@@ -361,11 +440,12 @@ export class NormalizationJournal {
           recoveryAction: action,
           recoveredAt: new Date().toISOString(),
           recoveredFrom: state,
-          recoverySuccess: true
+          recoverySuccess: true,
+          ...extraDoneMeta
         });
       } else {
-        // If state was CLEANUP_PENDING or FINAL_VERIFIED and canonical matches replacement, keep CLEANUP_PENDING!
-        const nextState = (state === NormalizationState.CLEANUP_PENDING || state === NormalizationState.FINAL_VERIFIED) && checkFp(canonical, replacementFingerprint)
+        // If state was CLEANUP_PENDING or FINAL_VERIFIED and canonical matches replacement (and not forced RECOVERY_REQUIRED), keep CLEANUP_PENDING!
+        const nextState = !forceRecoveryRequired && (state === NormalizationState.CLEANUP_PENDING || state === NormalizationState.FINAL_VERIFIED) && checkFp(canonical, replacementFingerprint)
           ? NormalizationState.CLEANUP_PENDING
           : NormalizationState.RECOVERY_REQUIRED;
 

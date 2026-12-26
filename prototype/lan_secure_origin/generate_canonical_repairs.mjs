@@ -86,8 +86,18 @@ export async function generateCanonicalRepairManifest() {
       const targetDerivativeName = `${baseName}_REPAIR_PROBE_HVC1.mp4`;
       const targetDerivativePath = path.join(PROBE_OUTPUT_DIR, targetDerivativeName);
 
+      const resolvedCandidate = path.resolve(item.candidatePath);
+      const resolvedTarget = path.resolve(targetDerivativePath);
+      if (resolvedTarget.toLowerCase() === resolvedCandidate.toLowerCase()) {
+        throw new Error(`Refusing to write derivative over source media: ${targetDerivativePath}`);
+      }
+      const existedBefore = fs.existsSync(targetDerivativePath);
+      if (existedBefore) {
+        throw new Error(`Refusing to overwrite pre-existing derivative: ${targetDerivativePath}`);
+      }
+
       console.log(`  Creating hvc1 stream-copy derivative: ${targetDerivativeName}...`);
-      const cmd = `ffmpeg -v error -i "${item.candidatePath}" -c copy -tag:v hvc1 "${targetDerivativePath}"`;
+      const cmd = `ffmpeg -v error -y -i "${item.candidatePath}" -c copy -tag:v hvc1 -movflags +faststart "${targetDerivativePath}"`;
       execSync(cmd, { stdio: ['ignore', 'ignore', 'pipe'] });
 
       if (!fs.existsSync(targetDerivativePath)) {
@@ -105,6 +115,9 @@ export async function generateCanonicalRepairManifest() {
       );
 
       if (!verifyResult.ok) {
+        if (!existedBefore && resolvedTarget.toLowerCase() !== resolvedCandidate.toLowerCase()) {
+          try { fs.unlinkSync(targetDerivativePath); } catch (_) {}
+        }
         throw new Error(`Verification failed for derivative ${targetDerivativeName}: ${verifyResult.reason}`);
       }
 

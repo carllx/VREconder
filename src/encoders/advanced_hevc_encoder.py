@@ -390,6 +390,7 @@ class AdvancedHEVCEncoder(BaseEncoder):
             
             # Execute encoding
             self.logger.debug(f"执行命令: {' '.join(cmd)}")
+            output_existed_before = output_path.exists()
             
             start_time = time.time()
             process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, bufsize=1)
@@ -401,7 +402,14 @@ class AdvancedHEVCEncoder(BaseEncoder):
             
             # Verify output
             if output_path.exists() and output_path.stat().st_size > 0:
-                post_output_gate(output_path, require_hvc1=True, require_faststart=True)
+                post_output_gate(
+                    output_path,
+                    require_hvc1=True,
+                    require_faststart=True,
+                    remove_on_failure=True,
+                    source_paths=[input_path],
+                    existed_before=output_existed_before,
+                )
                 self.logger.info(f"✅ 编码完成: {output_path.name}")
                 self.logger.info(f"   用时: {end_time - start_time:.2f}秒")
                 self.logger.info(f"   输出大小: {output_path.stat().st_size / (1024*1024):.2f} MB")

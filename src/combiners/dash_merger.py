@@ -232,6 +232,12 @@ class DashMerger:
             }
         ]
         
+        output_existed_before = output_file.exists()
+        can_unlink_failed = (not output_existed_before) and (
+            os.path.normcase(str(output_file.resolve(strict=False)))
+            != os.path.normcase(str(input_file.resolve(strict=False)))
+        )
+
         for strategy in strategies:
             self.logger.debug(f"Trying strategy: {strategy['name']}")
             try:
@@ -250,16 +256,16 @@ class DashMerger:
                     self.logger.debug(f"Strategy '{strategy['name']}' failed with return code {result.returncode}")
                     if result.stderr:
                         self.logger.debug(f"FFmpeg stderr: {result.stderr[:500]}")  # 只显示前500字符
-                    if output_file.exists():
+                    if can_unlink_failed and output_file.exists():
                         output_file.unlink()
                         
             except subprocess.TimeoutExpired:
                 self.logger.warning(f"Strategy '{strategy['name']}' timed out")
-                if output_file.exists():
+                if can_unlink_failed and output_file.exists():
                     output_file.unlink()
             except Exception as e:
                 self.logger.warning(f"Strategy '{strategy['name']}' error: {e}")
-                if output_file.exists():
+                if can_unlink_failed and output_file.exists():
                     output_file.unlink()
         
         self.logger.error("All repair strategies failed")
@@ -364,6 +370,11 @@ class DashMerger:
             # 最终合并
             if not output_file:
                 output_file = folder_path / f"{folder_path.name}.mp4"
+            output_existed_before = output_file.exists()
+            source_paths = [p for group in m4s_groups.values() for p in group]
+            init_file = folder_path / "init.mp4"
+            if init_file.exists():
+                source_paths.append(init_file)
             
             if len(processed_files) == 1:
                 # 只有一个文件，直接移动
@@ -390,7 +401,14 @@ class DashMerger:
                     self.logger.error(f"Final merge failed: {result.stderr}")
                     return False
             
-            post_output_gate(output_file, require_hvc1=True, require_faststart=True)
+            post_output_gate(
+                output_file,
+                require_hvc1=True,
+                require_faststart=True,
+                remove_on_failure=True,
+                source_paths=source_paths,
+                existed_before=output_existed_before,
+            )
             self.logger.info(f"Successfully merged to: {output_file}")
             return True
             

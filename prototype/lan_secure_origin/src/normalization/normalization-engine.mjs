@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { NormalizationJournal, NormalizationState } from './journal.mjs';
-import { getDiskFreeSpace } from './inventory-scanner.mjs';
+import { getDiskFreeSpace, evaluateBackupDirSafety } from './inventory-scanner.mjs';
 import { probeMediaFacts } from './ffprobe-facts.mjs';
 import { getMediaFingerprint, isFingerprintValid } from './fingerprint.mjs';
 import { verifyNormalizedOutput } from './verifier.mjs';
@@ -345,6 +345,15 @@ export class NormalizationEngine {
       return { ok: false, state: NormalizationState.FAILED_SAFE, error: 'BLOCKED_NO_SPACE' };
     }
 
+    if (this.keepBackup && this.backupDir) {
+      const backupCheck = evaluateBackupDirSafety(canonical, this.backupDir, { fileOps: this.fileOps });
+      if (!backupCheck.ok) {
+        this.journal.recordState(canonical, NormalizationState.FAILED_SAFE, { error: backupCheck.reason, ...backupCheck });
+        this.isProcessing = false; this.status = EngineStatus.SAFE_IDLE;
+        return { ok: false, state: NormalizationState.FAILED_SAFE, error: backupCheck.reason };
+      }
+    }
+
     const initialFingerprint = this.getMediaFingerprint(canonical);
     if (!initialFingerprint || typeof initialFingerprint.sizeBytes !== 'number' || typeof initialFingerprint.mtimeMs !== 'number') {
       this.isProcessing = false;
@@ -499,7 +508,9 @@ export class NormalizationEngine {
     this.journal.recordState(canonical, NormalizationState.FINAL_VERIFIED, {
       finalVerifiedAt: new Date().toISOString(),
       initialFingerprint,
-      replacementFingerprint
+      replacementFingerprint,
+      keepBackup: this.keepBackup,
+      backupDir: this.backupDir
     });
 
     if (this.fileOps.onFinalVerified) {
@@ -558,6 +569,8 @@ export class NormalizationEngine {
         finalVerifiedAt: new Date().toISOString(),
         initialFingerprint,
         replacementFingerprint,
+        keepBackup: this.keepBackup,
+        backupDir: this.backupDir,
         cleanupError
       });
       this.activeJob = null;

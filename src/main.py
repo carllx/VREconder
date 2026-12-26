@@ -177,6 +177,7 @@ def split_encode_merge(config, input_file, output_file, segment_duration, encode
         'ffmpeg', '-y', '-f', 'concat', '-safe', '0',
         '-i', str(concat_list), '-c', 'copy', '-movflags', '+faststart', str(output_file)
     ]
+    output_existed_before = output_file.exists()
     import subprocess
     result = subprocess.run(merge_cmd, capture_output=True, text=True)
     if result.returncode != 0:
@@ -186,7 +187,14 @@ def split_encode_merge(config, input_file, output_file, segment_duration, encode
         logger.error("合并失败: 输出文件为空或未生成")
         return False
     try:
-        post_output_gate(output_file, require_hvc1=True, require_faststart=True)
+        post_output_gate(
+            output_file,
+            require_hvc1=True,
+            require_faststart=True,
+            remove_on_failure=True,
+            source_paths=[input_file] + [Path(ef) for ef in encoded_files],
+            existed_before=output_existed_before,
+        )
     except MediaGateError as e:
         logger.error(f"Post-output gate failed: {e}")
         return False

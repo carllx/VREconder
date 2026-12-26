@@ -20,10 +20,12 @@
 
 ## 2. Verified Matrix vs. Unknown Scope
 
-> **Verification Level Distinction (Mandatory)**:
-> - **Level 1 — First-Frame Decode (`PASS_VIDEO` via Batch-Probe)**: HTTP `206` + `loadedmetadata` + `videoWidth > 0` + `videoHeight > 0` + `requestVideoFrameCallback` (`rVFC >= 1`) or `currentTime > 0.2`. Proves Safari hardware decoder initialization, **NOT** full playback stability.
-> - **Level 2 — Sustained Playback**: Continuous playback past watch threshold, audio unmuted (`AUDIO_STATE`), seek/pause/resume stability, and stall-free buffering.
-> - **Level 3 — Full VR Experience**: Stereo WebGL rendering + lens/viewer profile + Bluetooth controller (Gamepad/Keyboard/MediaSession) + watch-history persistence.
+> **Verification Level Distinction (Mandatory — Never Conflate Levels)**:
+> - **Level 1 — First-Frame Decode (`PASS_VIDEO` / 首帧成功)**: HTTP `206` + `loadedmetadata` + `videoWidth > 0` + `videoHeight > 0` + `requestVideoFrameCallback` (`rVFC >= 1`) or `currentTime > 0.2`. Proves Safari hardware decoder initialization, **NOT** sustained playback or full VR usability.
+> - **Level 2 — Sustained Playback (持续播放成功)**: Continuous playback (>15s / past watch threshold), audible unmuted audio (`AUDIO_STATE`), seek/pause/resume recovery, and stall-free buffering on real iPhone.
+> - **Level 3 — Full VR Experience (完整体验通过)**: Stereo WebGL rendering + lens/viewer profile + episode switching + Bluetooth controller (Gamepad/Keyboard/MediaSession) + watch-history persistence + error recovery.
+> - **Level 4 — Authorized Batch Normalization (允许批量改写)**: Explicit user authorization + promoted bucket in `repair-rules.mjs` + verified backup/rollback/disk capacity plan. **Never** equate Level 1 first-frame pass with Level 2/3 acceptance or Level 4 batch rewrite permission.
+> - **Stream Preservation Invariant**: Never silently drop chapters, audio tracks, or other data streams (e.g. `-an` fallback or blind `-map 0:v` stripping). Any topology change (such as chapter-aware `BUCKET_A2`) must be explicitly verified for packet/MD5/chapter semantic equivalence.
 
 | Category / Envelope | Device & OS Tested | Verification Level | Current Status |
 | :--- | :--- | :--- | :--- |
@@ -49,12 +51,13 @@
 
 All media-producing paths MUST target a single rule source (`compatibility-certifications.mjs` + `intake-preflight.mjs`) and enforce Pre-Encode/Pre-Op + Post-Output gates:
 
-| Pipeline / Entrypoint | Location | Current Gap | Required Unified Gate |
+| Pipeline / Entrypoint | Location | Actual Current Implementation | Remaining Gaps / Watchouts |
 | :--- | :--- | :--- | :--- |
-| **Normalization Engine** | `prototype/lan_secure_origin/src/normalization/normalization-engine.mjs` | Uses `repair-rules.mjs` (missing AV1 & unpromoted envelopes); `verifier.mjs` does not check `moov_first`; `.vreconder-old` deleted immediately on `DONE` (no `keepBackup`). | Align `repair-rules.mjs` with `compatibility-certifications.mjs` (promoted verified buckets only); add `requireMoovFirst` to `verifier.mjs`. |
-| **Derivative Generator** | `prototype/lan_secure_origin/generate_canonical_repairs.mjs` | Checks stream MD5 only; skips `verifyNormalizedOutput`. | Reuse `verifyNormalizedOutput` (`verifier.mjs`) + `moov_first` check. |
-| **Python Encoders** | `src/encoders/hevc_encoder.py`, `advanced_hevc_encoder.py`, `src/main.py` | Omit `-tag:v hvc1` (and final concat omits `+faststart`); post-check only `st_size > 0`. | Pre-encode `ffprobe` fact check; post-output check for `hvc1`, `moov_first`, `yuv420p`/`p010le`, non-zero A/V streams. *(Do not alter production encoding presets without separate review.)* |
-| **Splitter & DASH Mergers** | `src/processors/video_splitter.py`, `src/combiners/dash_merger.py`, `scripts/*/merge_dash.*` | Omit `-tag:v hvc1` and `+faststart` on final concat; no `ffprobe` post-check. | Run unified post-output `ffprobe` check (`codec_tag_string == hvc1` for HEVC, `moov_first`, intact A/V). |
+| **Normalization Engine & Batch Runner** | `prototype/lan_secure_origin/src/normalization/normalization-engine.mjs`, `batch-runner.mjs`, `verifier.mjs`, `journal.mjs`, `repair-rules.mjs`, `inventory-scanner.mjs` | Unified `classification.mjs` onto `evaluateMediaFacts`; promoted 5 verified 8-bit buckets in `repair-rules.mjs` (10-bit & uncertified buckets stay fail-closed); both rules in `repair-rules.mjs` pass `-movflags +faststart`; `verifier.mjs` enforces `requireMoovFirst`; optional `keepBackup` + `backupDir` (`backup_manifest.json`) survives crash recovery in `journal.mjs`; `evaluateBackupDirSafety` enforces cross-drive / same-drive free-space & write-access prechecks before mutation. | `normalization-engine.mjs` only enforces `moov_first` when the matched bucket declares `moovLocation: 'moov_first'` (though `ffmpegArgs` now always emits `-movflags +faststart`). |
+| **Derivative Generator** | `prototype/lan_secure_origin/generate_canonical_repairs.mjs` | Runs `-c copy -tag:v hvc1 -movflags +faststart`, refuses overwriting pre-existing targets or matching source path, invokes `verifyNormalizedOutput(..., { requireMoovFirst: true })`, and only unlinks freshly created failed derivatives. | Legacy Issue #21 probe tool; outputs `_REPAIR_PROBE_HVC1.mp4` outside active media roots only. |
+| **Python Encoders & Main Pipeline** | `src/encoders/hevc_encoder.py`, `advanced_hevc_encoder.py`, `src/main.py`, `src/utils/media_gate.py` | Enforces `pre_encode_check` + `-tag:v hvc1` + `-movflags +faststart` + `post_output_gate(..., remove_on_failure=True, source_paths=..., existed_before=...)` which safely deletes only freshly created rejected outputs (never source or pre-existing files), without altering production encoding presets. | `src/main.py` concat does not inject `-tag:v hvc1` if pre-encoded segments were `hev1` (caught and removed by `post_output_gate`). |
+| **Python Splitter & DASH Merger** | `src/processors/video_splitter.py`, `src/combiners/dash_merger.py` | Enforces `pre_encode_check`, `-movflags +faststart`, and `post_output_gate(..., remove_on_failure=True, source_paths=..., existed_before=...)` on segment & merged outputs; `dash_merger.py` retry unlinks guarded by `can_unlink_failed`. | `skip_encode=True` split mode passes `require_hvc1=False` (preserves source tag); `merge_segments` & `dash_merger` concat `-c copy` do not retag `hev1 -> hvc1` (rejected and deleted by `post_output_gate`). |
+| **Standalone Shell / PS1 DASH Scripts** | `scripts/windows/merge_dash.ps1`, `batch_merge_dash.ps1`, `scripts/macos/merge_dash.sh`, `batch_merge_dash.sh` | Legacy standalone scripts. | **UNPROTECTED GAP**: No `-tag:v hvc1`, no `-movflags +faststart`, no `ffprobe` post-output gate, and contain a `"Video Only"` (`-an`) fallback that can silently drop audio tracks. Avoid for production VR media; prefer `src/combiners/dash_merger.py`. |
 
 ---
 
@@ -67,4 +70,7 @@ All media-producing paths MUST target a single rule source (`compatibility-certi
   - `test-normalization-preflight.mjs` (71/71)
   - `test-normalization-safety-round5.mjs` (39/39) & `round6.mjs` (90/90)
   - `test-preflight-registry-bridge.mjs` & `test-batch-probe-manifest.mjs` (7/7)
-  - `test-issue22-rule-consistency.mjs` (Issue #22 rule-source & output-gate contract)
+  - `test-issue22-rule-consistency.mjs` (7/7; Issue #22 rule-source & output-gate contract)
+  - `test-repair-faststart.mjs` (5/5; faststart `-movflags +faststart` & fail-closed rule bounds)
+  - `test-normalization-backup-retention.mjs` (52/52; `keepBackup` crash recovery & cross-drive `backupDir` prechecks)
+  - `tests/test_media_gate.py` (13/13; safe `remove_on_failure` guards against deleting source/pre-existing files)

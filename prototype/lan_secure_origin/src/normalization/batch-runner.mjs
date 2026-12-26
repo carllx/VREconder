@@ -6,7 +6,7 @@ import { NormalizationJournal, NormalizationState } from './journal.mjs';
 import { probeMediaFacts } from './ffprobe-facts.mjs';
 import { classifyMedia, isDerivativeFile, MediaClass } from './classification.mjs';
 import { findRepairCandidate, matchNormalizedCertifiedBucket } from './repair-rules.mjs';
-import { evaluateDiskFreeSpaceSafety } from './inventory-scanner.mjs';
+import { evaluateDiskFreeSpaceSafety, evaluateBackupDirSafety } from './inventory-scanner.mjs';
 import {
   verifyAuthorizationUniverse,
   verifyCandidatePreMutationAuthorization,
@@ -487,10 +487,11 @@ export class BatchNormalizationRunner {
       const spaceCheck = evaluateDiskFreeSpaceSafety(targetPath, { fileOps: this.fileOps });
       if (!spaceCheck.ok) {
         console.error(`[BatchNormalizationRunner] FATAL: Free space gate failed for ${targetPath}: ${spaceCheck.reason}`);
-        this.status = BatchStatus.BLOCKED; this.isBlocked = true;
-        this.blockReason = `DISK_SPACE_GATE_STOPPED: ${spaceCheck.reason}`;
-        this.activeJobPath = null; this._emitProgress();
-        break;
+        this.status = BatchStatus.BLOCKED; this.isBlocked = true; this.blockReason = `DISK_SPACE_GATE_STOPPED: ${spaceCheck.reason}`; this.activeJobPath = null; this._emitProgress(); break;
+      }
+      if (this.keepBackup && this.backupDir) {
+        const bCheck = evaluateBackupDirSafety(targetPath, this.backupDir, { fileOps: this.fileOps });
+        if (!bCheck.ok) { console.error(`[BatchNormalizationRunner] FATAL: Backup dir gate failed for ${targetPath}: ${bCheck.reason}`); this.status = BatchStatus.BLOCKED; this.isBlocked = true; this.blockReason = `BACKUP_DIR_GATE_STOPPED: ${bCheck.reason}`; this.activeJobPath = null; this._emitProgress(); break; }
       }
 
       // Re-verify current journal state before mutation

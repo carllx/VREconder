@@ -54,6 +54,78 @@ export function evaluateDiskFreeSpaceSafety(targetPath, options = {}) {
 }
 
 /**
+ * Evaluates backupDir accessibility, writability, and free disk space safety
+ * (cross-drive aware) before mutating any target file.
+ *
+ * @param {string} targetPath
+ * @param {string} backupDir
+ * @param {object} [options]
+ * @returns {{ ok: boolean, reason?: string, error?: string, available: number, requiredFree: number, sameDrive?: boolean }}
+ */
+export function evaluateBackupDirSafety(targetPath, backupDir, options = {}) {
+  if (!backupDir || typeof backupDir !== 'string') {
+    return { ok: false, reason: 'BLOCKED_BACKUP_DIR_INVALID', available: -1, requiredFree: -1 };
+  }
+  const fileOps = options.fileOps || {};
+  const statFn = fileOps.statSync || fs.statSync;
+  const existsFn = fileOps.existsSync || fs.existsSync;
+  const mkdirFn = fileOps.mkdirSync || fs.mkdirSync;
+  const accessFn = fileOps.accessSync || fs.accessSync;
+  const freeSpaceFn = options.getDiskFreeSpace || fileOps.getDiskFreeSpace || getDiskFreeSpace;
+
+  let stat;
+  try {
+    stat = statFn(targetPath);
+  } catch (err) {
+    return { ok: false, reason: 'BLOCKED_BACKUP_SPACE_STAT_FAILED', error: err.message, available: -1, requiredFree: -1 };
+  }
+
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedBackup = path.resolve(backupDir);
+
+  try {
+    if (!existsFn(resolvedBackup)) {
+      mkdirFn(resolvedBackup, { recursive: true });
+    }
+    const dirStat = statFn(resolvedBackup);
+    if (!dirStat.isDirectory()) {
+      return { ok: false, reason: 'BLOCKED_BACKUP_DIR_UNAVAILABLE', error: 'backupDir is not a directory', available: -1, requiredFree: -1 };
+    }
+  } catch (err) {
+    return { ok: false, reason: 'BLOCKED_BACKUP_DIR_UNAVAILABLE', error: err.message, available: -1, requiredFree: -1 };
+  }
+
+  try {
+    accessFn(resolvedBackup, fs.constants.W_OK);
+  } catch (err) {
+    return { ok: false, reason: 'BLOCKED_BACKUP_DIR_UNWRITABLE', error: err.message, available: -1, requiredFree: -1 };
+  }
+
+  const rootTarget = path.parse(resolvedTarget).root.toUpperCase();
+  const rootBackup = path.parse(resolvedBackup).root.toUpperCase();
+  let sameDrive = rootTarget === rootBackup;
+  if (sameDrive && rootTarget === '/') {
+    try {
+      sameDrive = stat.dev === statFn(resolvedBackup).dev;
+    } catch (_) {}
+  }
+
+  const singleMargin = Math.ceil(stat.size * 1.2);
+  const requiredFree = typeof options.requiredBytes === 'number'
+    ? options.requiredBytes
+    : (sameDrive ? singleMargin + stat.size : singleMargin);
+  const available = freeSpaceFn(resolvedBackup);
+
+  if (available < 0) {
+    return { ok: false, reason: 'BLOCKED_BACKUP_SPACE_UNKNOWN', available, requiredFree, sameDrive };
+  }
+  if (available < requiredFree) {
+    return { ok: false, reason: 'BLOCKED_BACKUP_NO_SPACE', available, requiredFree, sameDrive };
+  }
+  return { ok: true, available, requiredFree, sameDrive };
+}
+
+/**
  * Scans directories recursively and collects media files.
  * 
  * @param {string[]} rootDirs 

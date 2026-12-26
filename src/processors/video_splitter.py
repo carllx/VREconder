@@ -196,6 +196,7 @@ class VideoSplitter:
                     cmd += ['-rc', 'vbr', '-cq', str(crf), '-b:v', '0', '-maxrate', '50M', '-bufsize', '100M']
             
             # Run FFmpeg
+            output_existed_before = segment.output_file.exists()
             process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, bufsize=1)
             for line in process.stdout:
                 if progress_logger:
@@ -208,6 +209,9 @@ class VideoSplitter:
                     segment.output_file,
                     require_hvc1=(not skip_encode),
                     require_faststart=True,
+                    remove_on_failure=True,
+                    source_paths=[segment.input_file],
+                    existed_before=output_existed_before,
                 )
                 segment.status = "completed"
                 self.logger.info(f"[SUCCESS] Segment {segment.segment_index} completed: {segment.output_file}")
@@ -363,13 +367,22 @@ class VideoSplitter:
             ]
             
             # Run FFmpeg
+            output_existed_before = output_path.exists()
+            segment_sources = [s.output_file for s in completed_segments] + [s.input_file for s in completed_segments]
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
             
             # Clean up file list
             file_list_path.unlink(missing_ok=True)
             
             if output_path.exists() and output_path.stat().st_size > 0:
-                post_output_gate(output_path, require_hvc1=True, require_faststart=True)
+                post_output_gate(
+                    output_path,
+                    require_hvc1=True,
+                    require_faststart=True,
+                    remove_on_failure=True,
+                    source_paths=segment_sources,
+                    existed_before=output_existed_before,
+                )
                 self.logger.info(f"✅ Merge completed: {output_path}")
                 return True
             else:

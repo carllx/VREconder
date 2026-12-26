@@ -53,9 +53,11 @@ const INTAKE_TO_MEDIA_CLASS_EXPECTED = {
 console.log('Running Issue #22 rule-source consistency & output-gate contract tests...');
 
 // 1. Every promoted 8-bit bucket in repair-rules.mjs must exist in compatibility-certifications.mjs (SSOT)
+assert.ok(PROMOTED_PHYSICAL_REPAIR_BUCKETS.length > 0, 'PROMOTED_PHYSICAL_REPAIR_BUCKETS must not be empty');
 for (const bucket of PROMOTED_PHYSICAL_REPAIR_BUCKETS) {
-  const inCert = CERTIFIED_REPAIR_EVIDENCE_ENVELOPES.some((e) => e.id === bucket.id);
-  assert.equal(inCert, true, `Promoted bucket ${bucket.id} must exist in CERTIFIED_REPAIR_EVIDENCE_ENVELOPES`);
+  assert.ok(typeof bucket.bucketId === 'string' && bucket.bucketId.length > 0, 'Promoted bucket must define non-empty bucketId');
+  const inCert = CERTIFIED_REPAIR_EVIDENCE_ENVELOPES.some((e) => typeof e.envelopeId === 'string' && e.envelopeId === bucket.bucketId);
+  assert.equal(inCert, true, `Promoted bucket ${bucket.bucketId} must exist in CERTIFIED_REPAIR_EVIDENCE_ENVELOPES`);
 }
 console.log('  [PASS] 1. Promoted repair buckets share SSOT with compatibility-certifications.mjs');
 
