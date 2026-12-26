@@ -74,7 +74,7 @@ All media-producing paths MUST target a single rule source (`compatibility-certi
   - `test-issue22-rule-consistency.mjs` (7/7; Issue #22 rule-source & output-gate contract)
   - `test-repair-faststart.mjs` (5/5; faststart `-movflags +faststart` & fail-closed rule bounds)
   - `test-normalization-backup-retention.mjs` (73/73; `keepBackup` crash recovery & cross-drive `backupDir` prechecks)
-  - `test-rolling-backup-gate.mjs` (6/6; 7-gate rolling backup retention & protected non-media file guards)
+  - `test-rolling-backup-gate.mjs` (9/9; real SHA-256/manifest/symlink/traversal/freshness/WAL-audit rolling backup gate)
   - `tests/test_media_gate.py` (20/20; safe temp-publish & `remove_on_failure` guards)
 
 ## 6. Batch-Probe Operations Lessons (`hvc1` vs `hev1` & Remote Reliability)

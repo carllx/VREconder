@@ -1,108 +1,281 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-/**
- * Evaluates whether a single original media backup is eligible for deletion
- * under the rolling-backup retention policy.
- *
- * ALL 7 gates must explicitly pass. Missing/unknown values fail closed.
- * Never allows deleting non-media files (configs, ledgers, certs, manifests, logs).
- *
- * @param {object} evidence
- * @returns {{ eligible: boolean, reasons: string[], backupPath: string | null }}
- */
-export function evaluateRollingBackupRelease(evidence = {}) {
-  const reasons = [];
-  const backupPath = evidence.backupPath || null;
+const ALLOWED_MEDIA_EXTS = new Set(['.mp4', '.mov', '.m4v', '.mkv', '.webm']);
+const PROTECTED_NAME_RE = /manifest|ledger|registry|cache|journal|cert|key|config|log/i;
+const DEFAULT_MAX_EVIDENCE_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
-  if (!backupPath || typeof backupPath !== 'string') {
-    reasons.push('MISSING_BACKUP_PATH');
-  } else {
-    const ext = path.extname(backupPath).toLowerCase();
-    const base = path.basename(backupPath).toLowerCase();
-    const allowedMediaExts = new Set(['.mp4', '.mov', '.m4v', '.mkv', '.webm']);
-    if (!allowedMediaExts.has(ext) || /manifest|ledger|registry|cache|journal|cert|key|config|log/.test(base)) {
-      reasons.push('NON_MEDIA_PROTECTED_FILE');
+function normalizeAbs(p) {
+  return path.resolve(p).replace(/\\/g, '/').toLowerCase();
+}
+
+function isInsideRoot(targetPath, rootPath) {
+  const rel = path.relative(path.resolve(rootPath), path.resolve(targetPath));
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function sha256FileSync(filePath) {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  const buf = Buffer.allocUnsafe(1024 * 1024);
+  try {
+    let bytesRead;
+    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
     }
+  } finally {
+    fs.closeSync(fd);
   }
+  return hash.digest('hex');
+}
 
-  // Gate 1: No re-encoding (lossless stream-copy remux only)
-  if (evidence.requiresReencoding !== false || evidence.streamCopyVerified !== true) {
-    reasons.push('REENCODE_OR_UNVERIFIED_STREAMCOPY');
+function appendAuditLineStrict(logPath, record) {
+  fs.mkdirSync(path.dirname(logPath), { recursive: true });
+  const fd = fs.openSync(logPath, 'a');
+  try {
+    fs.writeSync(fd, JSON.stringify(record) + '\n', null, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
   }
-  // Gate 2: Video/audio streams, packet counts, and duration match
-  if (evidence.streamsMatch !== true || evidence.packetsMatch !== true || evidence.durationMatch !== true) {
-    reasons.push('STREAM_PACKET_OR_DURATION_MISMATCH');
-  }
-  // Gate 3: Chapters & required metadata intact
-  if (evidence.chaptersAndMetadataIntact !== true) {
-    reasons.push('METADATA_OR_CHAPTERS_NOT_VERIFIED');
-  }
-  // Gate 4: Production player actually loaded the repaired version
-  if (evidence.playerLoadedRepaired !== true) {
-    reasons.push('PLAYER_NOT_LOADED_REPAIRED');
-  }
-  // Gate 5: Real iPhone sustained playback + seek verification (L1 + L2)
-  if (evidence.iphoneL1Pass !== true || evidence.iphoneL2SustainedPass !== true || evidence.iphoneSeekRecovered !== true) {
-    reasons.push('MISSING_IPHONE_L2_SUSTAINED_AND_SEEK_PROOF');
-  }
-  // Gate 6: History, favorites, and VR settings intact
-  if (evidence.historyAndPrefsIntact !== true) {
-    reasons.push('HISTORY_OR_PREFS_NOT_VERIFIED');
-  }
-  // Gate 7: No incomplete transaction or recovery anomaly
-  if (evidence.noOpenTransactions !== true || evidence.hasRecoveryAnomaly === true) {
-    reasons.push('OPEN_TRANSACTION_OR_ANOMALY');
-  }
-  // Extra invariant: retained repaired file must exist on disk
-  if (evidence.retainedFileExists !== true) {
-    reasons.push('RETAINED_FILE_MISSING');
-  }
-
-  return { eligible: reasons.length === 0, reasons, backupPath };
 }
 
 /**
- * Releases an eligible backup (unless dryRun=true) and appends an immutable
- * audit receipt entry to deletionLogPath.
- *
- * @param {object} evidence
- * @param {{ dryRun?: boolean, deletionLogPath?: string }} [options]
- * @returns {{ deleted: boolean, dryRun: boolean, freedBytes: number, evaluation: object }}
+ * Verifies a backup deletion request against REAL on-disk files, manifest entries,
+ * SHA-256 digests, symlink/traversal guards, and identity-bound probe evidence.
+ * Never trusts bare booleans alone.
  */
-export function releaseRollingBackup(evidence, options = {}) {
-  const dryRun = options.dryRun !== false;
-  const evaluation = evaluateRollingBackupRelease(evidence);
-  let deleted = false;
-  let freedBytes = 0;
+export function evaluateRollingBackupRelease(req = {}) {
+  const reasons = [];
+  const backupPath = req.backupPath ? path.resolve(req.backupPath) : null;
+  const backupRoot = req.backupRoot ? path.resolve(req.backupRoot) : null;
+  const retainedPath = req.retainedPath ? path.resolve(req.retainedPath) : null;
+  const manifestPath = req.manifestPath ? path.resolve(req.manifestPath) : null;
+  const maxAgeMs = Number.isFinite(req.maxEvidenceAgeMs) ? req.maxEvidenceAgeMs : DEFAULT_MAX_EVIDENCE_AGE_MS;
+  const nowMs = Number.isFinite(req.nowMs) ? req.nowMs : Date.now();
 
-  if (evaluation.eligible && evaluation.backupPath && fs.existsSync(evaluation.backupPath)) {
-    const sz = fs.statSync(evaluation.backupPath).size;
-    if (!dryRun) {
-      fs.unlinkSync(evaluation.backupPath);
-      deleted = true;
-      freedBytes = sz;
-    } else {
-      freedBytes = sz;
+  if (!backupPath || !backupRoot) {
+    return { eligible: false, reasons: ['MISSING_BACKUP_PATH_OR_ROOT'], backupPath, backupBytes: 0, backupSha256: null };
+  }
+
+  // Guard 1: Path containment & protected filename check (no traversal, no non-media)
+  if (!isInsideRoot(backupPath, backupRoot)) {
+    reasons.push('BACKUP_OUTSIDE_AUTHORIZED_ROOT');
+  }
+  const ext = path.extname(backupPath).toLowerCase();
+  const base = path.basename(backupPath).toLowerCase();
+  if (!ALLOWED_MEDIA_EXTS.has(ext) || PROTECTED_NAME_RE.test(base)) {
+    reasons.push('NON_MEDIA_PROTECTED_FILE');
+  }
+
+  // Guard 2: Backup exists, is a regular file (not symlink), and not inside any forbidden production root
+  let bakStat = null;
+  let bakReal = null;
+  try {
+    const lstat = fs.lstatSync(backupPath);
+    if (lstat.isSymbolicLink()) reasons.push('BACKUP_IS_SYMLINK');
+    if (!lstat.isFile()) reasons.push('BACKUP_NOT_REGULAR_FILE');
+    bakStat = lstat;
+    bakReal = fs.realpathSync(backupPath);
+    const rootReal = fs.realpathSync(backupRoot);
+    if (!isInsideRoot(bakReal, rootReal)) reasons.push('BACKUP_REALPATH_ESCAPES_ROOT');
+  } catch {
+    reasons.push('BACKUP_FILE_MISSING');
+  }
+
+  if (Array.isArray(req.forbiddenRoots)) {
+    for (const fRoot of req.forbiddenRoots) {
+      if (fRoot && (isInsideRoot(backupPath, fRoot) || (bakReal && isInsideRoot(bakReal, fRoot)))) {
+        reasons.push('BACKUP_INSIDE_FORBIDDEN_PRODUCTION_ROOT');
+      }
     }
   }
 
-  if (options.deletionLogPath) {
-    fs.mkdirSync(path.dirname(options.deletionLogPath), { recursive: true });
-    const record = {
-      timestamp: new Date().toISOString(),
-      dryRun,
-      deleted,
-      freedBytes,
-      origFp: evidence.origFp || null,
-      newFp: evidence.newFp || null,
-      backupPath: evaluation.backupPath,
-      backupSha256: evidence.backupSha256 || null,
-      eligible: evaluation.eligible,
-      reasons: evaluation.reasons
-    };
-    fs.appendFileSync(options.deletionLogPath, JSON.stringify(record) + '\n', 'utf8');
+  // Guard 3: Retained repaired file exists, is a regular file (not symlink), and is distinct from backup
+  let retStat = null;
+  let retReal = null;
+  if (!retainedPath) {
+    reasons.push('MISSING_RETAINED_PATH');
+  } else {
+    try {
+      const rl = fs.lstatSync(retainedPath);
+      if (rl.isSymbolicLink()) reasons.push('RETAINED_IS_SYMLINK');
+      if (!rl.isFile() || rl.size <= 0) reasons.push('RETAINED_EMPTY_OR_NOT_FILE');
+      retStat = rl;
+      retReal = fs.realpathSync(retainedPath);
+      if (bakReal && normalizeAbs(bakReal) === normalizeAbs(retReal)) {
+        reasons.push('BACKUP_AND_RETAINED_ARE_SAME_FILE');
+      }
+      if (bakStat && retStat && bakStat.dev === retStat.dev && bakStat.ino === retStat.ino && bakStat.ino !== 0) {
+        reasons.push('BACKUP_AND_RETAINED_SHARE_INODE');
+      }
+    } catch {
+      reasons.push('RETAINED_FILE_MISSING');
+    }
   }
 
-  return { deleted, dryRun, freedBytes, evaluation };
+  // Guard 4: Backup manifest verification (entry exists, matches origFp/newFp, bytes, and status SWAPPED_OK)
+  let manifestEntry = null;
+  if (!manifestPath || !fs.existsSync(manifestPath)) {
+    reasons.push('BACKUP_MANIFEST_MISSING');
+  } else {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const entries = Array.isArray(manifest.entries) ? manifest.entries : [];
+      manifestEntry = entries.find(e => e.backupPath && normalizeAbs(e.backupPath) === normalizeAbs(backupPath));
+      if (!manifestEntry) {
+        reasons.push('BACKUP_MANIFEST_ENTRY_NOT_FOUND');
+      } else {
+        if (manifestEntry.status !== 'SWAPPED_OK') reasons.push('BACKUP_MANIFEST_STATUS_NOT_SWAPPED_OK');
+        if (!req.expectedOrigFp || manifestEntry.origFp !== req.expectedOrigFp) reasons.push('ORIG_FINGERPRINT_MISMATCH');
+        if (!req.expectedNewFp || manifestEntry.newFp !== req.expectedNewFp) reasons.push('NEW_FINGERPRINT_MISMATCH');
+        if (bakStat && Number(manifestEntry.backupBytes) !== bakStat.size) reasons.push('BACKUP_SIZE_MISMATCH_MANIFEST');
+        if (retStat && Number.isFinite(Number(manifestEntry.backupBytes)) && retStat.size < Number(manifestEntry.backupBytes)) {
+          reasons.push('RETAINED_SMALLER_THAN_ORIGINAL');
+        }
+      }
+    } catch {
+      reasons.push('BACKUP_MANIFEST_INVALID_JSON');
+    }
+  }
+
+  // Guard 5: Actual SHA-256 verification of the backup file against manifest
+  let actualSha256 = null;
+  if (bakStat && bakStat.isFile() && !reasons.includes('BACKUP_IS_SYMLINK') && manifestEntry?.backupSha256) {
+    try {
+      actualSha256 = sha256FileSync(backupPath);
+      if (actualSha256.toLowerCase() !== String(manifestEntry.backupSha256).toLowerCase()) {
+        reasons.push('BACKUP_SHA256_MISMATCH');
+      }
+    } catch {
+      reasons.push('BACKUP_SHA256_READ_FAILED');
+    }
+  } else if (manifestEntry && !manifestEntry.backupSha256) {
+    reasons.push('BACKUP_MANIFEST_MISSING_SHA256');
+  }
+
+  // Guard 6: Structured playback evidence bound to the CURRENT repaired newFp & freshness window
+  const ev = req.playbackEvidence;
+  if (!ev || typeof ev !== 'object') {
+    reasons.push('MISSING_PLAYBACK_EVIDENCE');
+  } else {
+    if (!req.expectedNewFp || ev.fingerprintId !== req.expectedNewFp) reasons.push('PLAYBACK_EVIDENCE_FP_MISMATCH');
+    if (ev.probeVerdict !== 'PASS_VIDEO') reasons.push('PLAYBACK_VERDICT_NOT_PASS_VIDEO');
+    const dc = ev.deviceContext || {};
+    if (dc.l1Verdict !== 'L1_PASS' || dc.l2Verdict !== 'L2_PASS' || dc.seekRecovered !== true) {
+      reasons.push('PLAYBACK_L1_L2_SEEK_INCOMPLETE');
+    }
+    const tsMs = Date.parse(ev.timestamp || '');
+    if (!Number.isFinite(tsMs)) {
+      reasons.push('PLAYBACK_EVIDENCE_MISSING_TIMESTAMP');
+    } else if (nowMs - tsMs > maxAgeMs || tsMs > nowMs + 60_000) {
+      reasons.push('PLAYBACK_EVIDENCE_EXPIRED');
+    }
+  }
+
+  // Guard 7: Player live load proof, lossless invariant, history/prefs, and clean transaction state
+  const checks = req.runtimeChecks || {};
+  if (checks.playerLoadedFingerprintId !== req.expectedNewFp || !req.expectedNewFp) {
+    reasons.push('PLAYER_NOT_LOADED_REPAIRED_FP');
+  }
+  if (checks.requiresReencoding !== false || checks.packetsVerified !== true || checks.durationVerified !== true || checks.metadataAndChaptersVerified !== true) {
+    reasons.push('LOSSLESS_EQUIVALENCE_NOT_VERIFIED');
+  }
+  if (checks.historyAndPrefsVerified !== true) {
+    reasons.push('HISTORY_OR_PREFS_NOT_VERIFIED');
+  }
+  if (checks.openTransactionCount !== 0 || checks.hasRecoveryAnomaly !== false) {
+    reasons.push('OPEN_TRANSACTION_OR_ANOMALY');
+  }
+
+  return {
+    eligible: reasons.length === 0,
+    reasons: [...new Set(reasons)],
+    backupPath,
+    backupBytes: bakStat?.size || 0,
+    backupSha256: actualSha256
+  };
+}
+
+/**
+ * Releases a verified-redundant backup with write-ahead audit intent logging.
+ * If intent logging fails, deletion is ABORTED.
+ * dryRun NEVER deletes and NEVER counts toward freedBytes (reports candidateBytes separately).
+ */
+export function releaseRollingBackup(req, options = {}) {
+  const dryRun = options.dryRun !== false;
+  const deletionLogPath = options.deletionLogPath;
+  const evaluation = evaluateRollingBackupRelease(req);
+  const candidateBytes = evaluation.eligible ? evaluation.backupBytes : 0;
+
+  if (!evaluation.eligible) {
+    if (deletionLogPath) {
+      appendAuditLineStrict(deletionLogPath, {
+        phase: 'REJECTED',
+        timestamp: new Date().toISOString(),
+        dryRun,
+        deleted: false,
+        freedBytes: 0,
+        candidateBytes: 0,
+        backupPath: evaluation.backupPath,
+        reasons: evaluation.reasons
+      });
+    }
+    return { deleted: false, dryRun, freedBytes: 0, candidateBytes: 0, evaluation };
+  }
+
+  if (dryRun) {
+    if (deletionLogPath) {
+      appendAuditLineStrict(deletionLogPath, {
+        phase: 'DRY_RUN_ELIGIBLE',
+        timestamp: new Date().toISOString(),
+        dryRun: true,
+        deleted: false,
+        freedBytes: 0,
+        candidateBytes,
+        origFp: req.expectedOrigFp,
+        newFp: req.expectedNewFp,
+        backupPath: evaluation.backupPath,
+        backupSha256: evaluation.backupSha256
+      });
+    }
+    return { deleted: false, dryRun: true, freedBytes: 0, candidateBytes, evaluation };
+  }
+
+  if (!deletionLogPath) {
+    return {
+      deleted: false,
+      dryRun: false,
+      freedBytes: 0,
+      candidateBytes,
+      evaluation: { ...evaluation, eligible: false, reasons: ['AUDIT_LOG_PATH_REQUIRED_FOR_DELETE'] }
+    };
+  }
+
+  // Write-ahead audit intent: if this throws, NO deletion occurs!
+  appendAuditLineStrict(deletionLogPath, {
+    phase: 'DELETE_INTENT',
+    timestamp: new Date().toISOString(),
+    origFp: req.expectedOrigFp,
+    newFp: req.expectedNewFp,
+    backupPath: evaluation.backupPath,
+    backupSha256: evaluation.backupSha256,
+    expectedBytes: evaluation.backupBytes
+  });
+
+  fs.unlinkSync(evaluation.backupPath);
+
+  appendAuditLineStrict(deletionLogPath, {
+    phase: 'DELETE_COMMITTED',
+    timestamp: new Date().toISOString(),
+    deleted: true,
+    freedBytes: evaluation.backupBytes,
+    origFp: req.expectedOrigFp,
+    newFp: req.expectedNewFp,
+    backupPath: evaluation.backupPath,
+    backupSha256: evaluation.backupSha256
+  });
+
+  return { deleted: true, dryRun: false, freedBytes: evaluation.backupBytes, candidateBytes, evaluation };
 }
