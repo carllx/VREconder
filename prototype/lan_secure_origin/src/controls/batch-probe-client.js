@@ -14,19 +14,24 @@ const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_SUSTAINED_TARGET_SEC = 5.0;
 const DEFAULT_SEEK_TIMEOUT_MS = 8000;
 
-async function checkRangeStatus(videoUrl, timeoutMs) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), Math.min(timeoutMs, 5000));
-  try {
-    const res = await fetch(videoUrl, { headers: { Range: 'bytes=0-1' }, signal: ctrl.signal });
-    const status = res.status;
-    try { await res.body?.cancel(); } catch {}
-    return { rangeStatus: status, rangeOk: status === 206 || status === 200, range206: status === 206 };
-  } catch (err) {
-    return { rangeStatus: 0, rangeOk: false, range206: false, rangeError: err.message };
-  } finally {
-    clearTimeout(timer);
+async function checkRangeStatus(videoUrl, timeoutMs, { maxRetries = 1, fetchImpl = fetch } = {}) {
+  const attemptTimeoutMs = Math.max(1000, Math.min(timeoutMs || 10000, 10000));
+  let lastError = null;
+  for (let attempt = 1; attempt <= maxRetries + 1; attempt += 1) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), attemptTimeoutMs);
+    try {
+      const res = await fetchImpl(videoUrl, { headers: { Range: 'bytes=0-1' }, signal: ctrl.signal });
+      const status = res.status;
+      try { await res.body?.cancel(); } catch {}
+      return { rangeStatus: status, rangeOk: status === 206 || status === 200, range206: status === 206, rangeAttempts: attempt, rangeError: null };
+    } catch (err) {
+      lastError = err?.name === 'AbortError' ? `Range probe timed out after ${attemptTimeoutMs}ms` : (err?.message || 'Range network error');
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  return { rangeStatus: 0, rangeOk: false, range206: false, rangeAttempts: maxRetries + 1, rangeError: lastError };
 }
 
 function collectDeviceEnv() {
@@ -64,6 +69,8 @@ function buildPayload(base) {
     failureCategory: base.verdict === 'PASS_VIDEO' ? null : (base.failureCategory || (base.verdict === 'TIMEOUT' ? 'TIMEOUT' : 'UNKNOWN')),
     rangeStatus: base.rangeStatus,
     rangeOk: base.rangeOk,
+    rangeAttempts: base.rangeAttempts ?? 1,
+    rangeError: base.rangeError || null,
     metadataLoaded: base.metadataLoaded,
     readyState: base.readyState,
     videoWidth: base.videoWidth,
