@@ -25,13 +25,13 @@
      - **6 部授权试点无损重封装（`pilot6`，合计 `8.30 GiB`，不重编码、单文件串行、全量跨盘 SHA-256 备份保留于 `E:`）**：全部 **`6/6` `delta=+8B`、音视频包数严格一致、`moov_first` + `hvc1`、`0` 历史命中丢失、`6/6 READY_DIRECT`**，总耗时 **`452.7s`（`7m33s`，约 `54.5 s/GiB`）**。
      - **规则边界**：`repair-rules.mjs` 的只读 `CANDIDATE_10BIT_VERIFIED_ENVELOPES` 已补齐第 6 个规格组（`2880×1440@60` L150），**仍严格保持 fail-closed**（`test-issue22-rule-consistency.mjs` **7/7 PASS**），未扩大至其余 **259** 部。
      - **全量成本提示**：按实测 `54.5 s/GiB` 估算，剩余 259 部（约 `390 GiB`）串行恢复约需 **~5.9 小时**；且当前 `E:` 余量 **`323.42 GiB`**，**不足以**一次性保存全部未裁剪跨盘原片备份（需额外盘或分批策略）。
-     - **服务状态与 Phase 2 归位核查（只读准备完成，未停服/未切换/未删树）**：
-       - **+16 条新准入状态**：磁盘 `E:\PROJECTS\VREconder\prototype\lan_secure_origin\`（`media_health_registry.jsonl` `104,440 B` / `device_probe_cache.json` `62,180 B`）已全部落盘；但 `8443`（PID 20332）仅内存旧缓存、`18443`（PID 4296）与 `18444`（PID 244）各自运行在独立 `%TEMP%\vreconder-*` `storageDir` 中，**均尚未在内存中读取这 +16 条记录**。
-       - **`pilot6` 历史连续性核查**：已扫描 62 个 JSON/JSONL 文件 + 两份活跃 `ledger.journal.ndjson`（`18443`: `495` 行 / `162 KB`；`18444`: `378` 行 / `116 KB`），**零用户历史/收藏/VR 设置丢失**；命中仅在只读历史审计/账本文件中（`replacesFingerprintId` 已在生产注册表中建立 `origFp -> newFp` 映射）。
-       - **Phase 2 合并与启动约束**：两份活跃 `ledger.journal.ndjson`、`18444` 的 `media_health_registry.jsonl` 与 `controlled_directory_config.json`、共享证书（`ca.crt`/`server.crt`/`server.key`）须在停写后独立备份并按事件去重合并（严禁覆盖）；主目录切换前须先释放 `wt-render` 分支锁（`git switch --detach` 或 `git worktree remove`）。
-       - **长期滚动备份策略已加固（实证门禁，禁止仅凭布尔值删除）**：`rolling-backup-gate.mjs`（**`9/9 PASS`**）现强制核对授权备份根目录（排除符号链接/目录穿越/正式媒体目录）、`backup_manifest.json` 真实记录与 `SHA-256`、保留文件真实存在且非同一 inode、绑定当前 `newFp` 且未过期的结构化 L1+L2 播放证据、删除前 `fsync` 写入 `DELETE_INTENT` 审计意图（写入失败即中止）、`dry-run` `freedBytes` 恒为 `0`。本轮未删除 `pilot6` 真实备份（`8.30 GiB` 保留）。
-       - **Phase 2 隔离演练与统一启动入口完成**：新增脱离 `wt-render`/`scratch` 的 `prototype/lan_secure_origin/scripts/start-unified-render.mjs`（`--dry-run` 通过）。隔离演练验证：两份 `ledger.journal.ndjson` 合并去重 `873/873`、注册表排除 `9` 份测试副本仅纳入 `2` 条真实记录（`115+1→116`，`invalidated: 0`）、**`16/16` 新准入全部 `READY_DIRECT`**、证书复用与回滚核验通过（正式环境全程未触动）。
-       - **307 部滚动恢复最少人工方案（48 `8-bit` 与 259 `10-bit` 严格分离）**：每批 `≤ 100 GiB` 自动执行「跨盘备份 → 无损重封装 → 包数/流校验 → 播放器加载 → 免配对 iPhone 自动 L1+L2 队列 → `rolling-backup-gate.mjs` 实证释放备份」；用户全程仅需 **~2 次**（Batch 1：`8-bit` 48 部 / `76.88 GiB`）+ **~4 次**（Batch 2–5：`10-bit` 259 部 / `387.79 GiB`），无需逐片扫码或逐片确认。
+     - **Phase 2 主目录正式归位已完成（唯一长期工作目录 `E:\PROJECTS\VREconder`）**：
+       - 停服前已完成真实隔离 HTTPS 冒烟验证、`rolling-backup-gate.mjs` 保留文件真实指纹校验加固（**`10/10 PASS`**）、以及 `115+2→116` 注册表去重核实（`adef502534dc224d`、`f48f64097fc01b40` 中 1 条与既有 `fingerprintId` 合并，`102` imported、`0` invalidated）。
+       - 已优雅停止旧 `8080/8443`、`18080/18443`、`18081/18444`；全量运行数据与证书备份至 `E:\PROJECTS\VREconder_backups\phase2_pre_switch_20261226\`（27 文件 / `4.83 MiB`）。
+       - `wt-render` 已 `git switch --detach` 保留为回滚树（未删除）；主目录 `E:\PROJECTS\VREconder` 已非强制切换至 `feat/issue-34-render-usability-v0.1`。
+       - 已合并两份停写 `ledger.journal.ndjson`（**`873/873` 唯一事件**）及 `18444` 仅 **2 条**真实非测试注册记录（排除 `9` 份测试副本），复用可信 Root CA/TLS 证书至 `prototype/lan_secure_origin/certs/`。
+       - 统一正式服务已通过 `scripts/start-unified-render.mjs` 在 `8080/8443` 启动（默认 `G:\Media\VR\Render`）：实测 **TLS 通过、`/api/videos` `200`（`619` 部）、`/api/profiles` `200`、新增 `16/16` 全部 `HTTP 206`**。
+       - **保留边界**：未删除 `pilot6` 原片备份（`8.30 GiB`）、未删除 `wt-render` 回滚树、未执行 307 部批量替换、未合并 `master`。
 2. **并行补齐实际接入**。增量入库和内容身份模块已做隔离测试，受控服务尚未默认接入。验证真实 Controller 选目录、下载完成、下次刷新、重启、改名移动后历史与偏好连续性。未变文件复用缓存。重封装仍判新资产，先定显式关联和回滚，重编码与剪辑不自动继承。续播位置待验证。
 3. **主目录归位与恢复**。维护窗口另行授权。先核对启动依赖、证书、备份与恢复；停写后做一致性备份。优先在临时树干净且已保存时 detach 释放分支，保留回滚树至主目录复验成功。先提报 3–5 部匹配样本、跨盘备份空间及还原证据。真实替换、清理副本、删除工作树和合并各自按授权进行。不得整批放行。
 4. **设计由 Browser Lead 牵头**。复用 [访谈决策与设计记录](docs/design/iphone-playlist-and-auto-classification.md)，先对照下表；确认后将决定、验收条件与证据回填对应 Issue。原型、权重、图片来源未定。生产 Stash 接入仍待证据。
