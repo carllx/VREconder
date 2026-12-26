@@ -43,6 +43,7 @@ export function parseLauncherArgs(argv) {
     if (a === '--dry-run') args.dryRun = true;
     else if (a === '--cache-dir' && argv[i + 1]) args.cacheDir = path.resolve(argv[++i]);
     else if (a === '--root' && argv[i + 1]) args.mediaRoot = path.resolve(argv[++i]);
+    else if (a === '--certs-dir' && argv[i + 1]) args.certsDir = path.resolve(argv[++i]);
     else if (a === '--http-port' && argv[i + 1]) args.httpPort = Number(argv[++i]) || DEFAULT_HTTP_PORT;
     else if (a === '--https-port' && argv[i + 1]) args.httpsPort = Number(argv[++i]) || DEFAULT_HTTPS_PORT;
   }
@@ -76,18 +77,36 @@ export function buildPriorityPlanFromCache({
   mediaRoot = DEFAULT_MEDIA_ROOT,
   maxHistorical = 10,
   maxTenBitReps = 6,
-  batchSize = 8
+  batchSize = 8,
+  verifyOnDisk = false
 } = {}) {
   const normRoot = path.normalize(path.resolve(mediaRoot)).toLowerCase();
   const historicalIncomplete = [];
   const tenBitRepresentatives = [];
   let scopedEntries = 0;
+  let skippedMissingOrDrifted = 0;
 
   for (const [fpId, entry] of Object.entries(factsCache)) {
     const canonicalPath = entry?.fingerprint?.canonicalPath;
     if (!canonicalPath) continue;
     const normFile = path.normalize(path.resolve(canonicalPath)).toLowerCase();
     if (!normFile.startsWith(normRoot)) continue;
+    if (verifyOnDisk) {
+      if (!fs.existsSync(canonicalPath)) {
+        skippedMissingOrDrifted += 1;
+        continue;
+      }
+      try {
+        const st = fs.statSync(canonicalPath);
+        if (st.size !== entry.fingerprint.sizeBytes || Math.floor(st.mtimeMs) !== Math.floor(entry.fingerprint.mtimeMs)) {
+          skippedMissingOrDrifted += 1;
+          continue;
+        }
+      } catch {
+        skippedMissingOrDrifted += 1;
+        continue;
+      }
+    }
     scopedEntries += 1;
 
     const ext = path.extname(canonicalPath).toLowerCase();
@@ -107,6 +126,7 @@ export function buildPriorityPlanFromCache({
         category: 'historical_evidence_incomplete',
         specGroup: classified.envelopeKey || classified.subType || 'HISTORICAL_INCOMPLETE',
         relPath,
+        filePath: canonicalPath,
         streamUrl: relPath ? `/video?path=${encodeURIComponent(relPath)}` : `/video?id=${fpId}`
       });
     } else if (classified.category === AuditCategory.NEEDS_DEVICE_PROBE_10BIT) {
@@ -118,6 +138,7 @@ export function buildPriorityPlanFromCache({
         category: 'tenbit_main10_spec_group_rep',
         specGroup: classified.envelopeKey || 'MAIN10_UNKNOWN',
         relPath,
+        filePath: canonicalPath,
         streamUrl: relPath ? `/video?path=${encodeURIComponent(relPath)}` : `/video?id=${fpId}`
       });
     }
@@ -136,6 +157,7 @@ export function buildPriorityPlanFromCache({
 
   return {
     scopedEntries,
+    skippedMissingOrDrifted,
     historicalCandidates: historicalIncomplete.length,
     tenBitCandidates: tenBitRepresentatives.length,
     ...plan
@@ -169,6 +191,7 @@ export function sanitizePlanForOutput(plan) {
 
 export async function startPriorityProbeServer({
   plan,
+  mediaRoot = DEFAULT_MEDIA_ROOT,
   httpPort = DEFAULT_HTTP_PORT,
   httpsPort = DEFAULT_HTTPS_PORT,
   host = '0.0.0.0',
@@ -200,11 +223,16 @@ export async function startPriorityProbeServer({
     httpsPort,
     certsDir,
     disableHttps,
+    mediaRoot,
     dataDir: isolatedDataDir,
     autoScan: false,
     disableHeartbeat: true,
     quiet,
-    pilot: { enabled: false }
+    pilot: {
+      enabled: true,
+      storageDir: isolatedDataDir,
+      authorizedRoots: [mediaRoot]
+    }
   });
 
   return { srv, session, dataDir: isolatedDataDir, plan };
@@ -228,7 +256,8 @@ async function main() {
     mediaRoot: args.mediaRoot,
     maxHistorical: args.maxHistorical,
     maxTenBitReps: args.maxTenBitReps,
-    batchSize: args.batchSize
+    batchSize: args.batchSize,
+    verifyOnDisk: true
   });
 
   if (args.dryRun) {
@@ -246,6 +275,8 @@ async function main() {
   const primaryIp = localIps.find((ip) => ip.startsWith('192.168.')) || localIps[0] || '127.0.0.1';
   const { srv, dataDir: tempDataDir } = await startPriorityProbeServer({
     plan,
+    mediaRoot: args.mediaRoot,
+    certsDir: args.certsDir,
     httpPort: args.httpPort,
     httpsPort: args.httpsPort
   });
