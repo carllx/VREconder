@@ -1,5 +1,143 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
+
+const SHA256_CHUNK_BYTES = 1024 * 1024;
+
+function computeFileSha256Sync(filePath, fileOps = {}) {
+  const _open = fileOps.openSync || fs.openSync;
+  const _read = fileOps.readSync || fs.readSync;
+  const _close = fileOps.closeSync || fs.closeSync;
+  const hash = crypto.createHash('sha256');
+  const buf = Buffer.allocUnsafe(SHA256_CHUNK_BYTES);
+  let fd = null;
+  try {
+    fd = _open(filePath, 'r');
+    let n;
+    while ((n = _read(fd, buf, 0, buf.length, null)) > 0) hash.update(n === buf.length ? buf : buf.subarray(0, n));
+    return hash.digest('hex');
+  } finally {
+    if (fd !== null) { try { _close(fd); } catch (_) {} }
+  }
+}
+
+function bestEffortUnlink(target, unlinkFn, existsFn) {
+  if (!target) return;
+  try { if (existsFn(target)) unlinkFn(target); } catch (_) {}
+}
+
+function persistAndVerifyManifest({ manifestPath, canonical, entryData, fileOps = {} }) {
+  const _exists = fileOps.existsSync || fs.existsSync;
+  const _read = fileOps.readFileSync || fs.readFileSync;
+  const _write = fileOps.writeFileSync || fs.writeFileSync;
+  const _rename = fileOps.renameSync || fs.renameSync;
+  const _unlink = fileOps.unlinkSync || fs.unlinkSync;
+  let manifest = { version: 1, entries: {} };
+  if (_exists(manifestPath)) {
+    try {
+      const p = JSON.parse(_read(manifestPath, 'utf8'));
+      if (p && typeof p === 'object' && !Array.isArray(p)) {
+        manifest = { version: p.version || 1, entries: p.entries && typeof p.entries === 'object' && !Array.isArray(p.entries) ? p.entries : {} };
+      }
+    } catch (_) {}
+  }
+  manifest.entries[canonical] = entryData;
+  const tmp = `${manifestPath}.tmp`;
+  try {
+    _write(tmp, JSON.stringify(manifest, null, 2), 'utf8');
+    _rename(tmp, manifestPath);
+    const saved = JSON.parse(_read(manifestPath, 'utf8'))?.entries?.[canonical];
+    if (!saved || saved.backupPath !== entryData.backupPath) {
+      throw new Error('BACKUP_MANIFEST_VERIFY_FAILED: persisted manifest missing expected entry');
+    }
+  } catch (err) {
+    bestEffortUnlink(tmp, _unlink, _exists);
+    throw err;
+  }
+}
+
+/**
+ * Same-drive atomic rename or verified cross-drive EXDEV copy -> size ->
+ * streaming SHA-256 -> atomic manifest write/verify -> unlink oldPath.
+ * Fails closed without removing oldPath or pre-existing files on any error.
+ */
+export function safeMoveBackupWithVerify({
+  oldPath, originalPath, backupDir, initialFingerprint = null,
+  replacementFingerprint = null, retainedAt = new Date().toISOString(),
+  existingBackupPath = null, fileOps = {}
+}) {
+  const _exists = fileOps.existsSync || fs.existsSync;
+  const _stat = fileOps.statSync || fs.statSync;
+  const _mkdir = fileOps.mkdirSync || fs.mkdirSync;
+  const _rename = fileOps.renameSync || fs.renameSync;
+  const _copy = fileOps.copyFileSync || fs.copyFileSync;
+  const _unlink = fileOps.unlinkSync || fs.unlinkSync;
+  if (!_exists(oldPath)) return { ok: false, error: 'Original backup missing before retention', code: 'ENOENT' };
+
+  const canonical = path.normalize(path.resolve(originalPath));
+  const resolvedBackupDir = path.resolve(backupDir);
+  const manifestPath = path.join(resolvedBackupDir, 'backup_manifest.json');
+  const ext = path.extname(canonical);
+  const base = path.basename(canonical, ext);
+
+  let dest = null, tmpDest = null, createdTmp = false, createdDest = false, renamedSameDrive = false;
+  let sha256 = null, verifiedSizeBytes = null, reusedExisting = false;
+  try {
+    _mkdir(resolvedBackupDir, { recursive: true });
+    if (existingBackupPath && _exists(existingBackupPath)) {
+      const srcSt = _stat(oldPath), dstSt = _stat(existingBackupPath);
+      if (dstSt.size === srcSt.size) {
+        const srcHash = computeFileSha256Sync(oldPath, fileOps);
+        const dstHash = computeFileSha256Sync(existingBackupPath, fileOps);
+        if (srcHash === dstHash) {
+          dest = existingBackupPath; sha256 = dstHash; verifiedSizeBytes = dstSt.size; reusedExisting = true;
+        }
+      }
+    }
+    if (!reusedExisting) {
+      dest = path.join(resolvedBackupDir, `${base}${ext}.vreconder-old`);
+      if (_exists(dest)) dest = path.join(resolvedBackupDir, `${base}.${Date.now()}${ext}.vreconder-old`);
+      try {
+        _rename(oldPath, dest);
+        renamedSameDrive = true; createdDest = true;
+      } catch (moveErr) {
+        if (moveErr.code !== 'EXDEV') throw moveErr;
+        tmpDest = `${dest}.${process.pid}.${Date.now()}.tmp`;
+        if (!_exists(tmpDest)) createdTmp = true;
+        _copy(oldPath, tmpDest);
+        if (!_exists(tmpDest)) throw new Error('BACKUP_COPY_VERIFY_FAILED: destination copy missing after copyFileSync');
+        const srcSt = _stat(oldPath), dstSt = _stat(tmpDest);
+        if (dstSt.size !== srcSt.size) throw new Error(`BACKUP_SIZE_MISMATCH: expected ${srcSt.size} bytes, got ${dstSt.size}`);
+        const srcHash = computeFileSha256Sync(oldPath, fileOps);
+        const dstHash = computeFileSha256Sync(tmpDest, fileOps);
+        if (dstHash !== srcHash) throw new Error(`BACKUP_SHA256_MISMATCH: source ${srcHash} !== dest ${dstHash}`);
+        sha256 = dstHash; verifiedSizeBytes = dstSt.size;
+        _rename(tmpDest, dest);
+        createdTmp = false; createdDest = true;
+        if (!_exists(dest)) throw new Error('BACKUP_COPY_VERIFY_FAILED: destination missing after temp rename');
+      }
+    }
+    persistAndVerifyManifest({
+      manifestPath, canonical, fileOps,
+      entryData: {
+        originalPath: canonical, backupPath: dest, initialFingerprint, replacementFingerprint, retainedAt,
+        ...(sha256 ? { sha256 } : {}), ...(verifiedSizeBytes !== null ? { sizeBytes: verifiedSizeBytes } : {})
+      }
+    });
+    if (!renamedSameDrive) _unlink(oldPath);
+    return {
+      ok: true, backupPath: dest, retainedAt,
+      movedVia: reusedExisting ? 'reuse_verified' : (renamedSameDrive ? 'rename' : 'copy_verify'),
+      ...(sha256 ? { sha256 } : {})
+    };
+  } catch (err) {
+    // Never unlink oldPath, a pre-existing backup, or a same-drive renamed dest.
+    if (!renamedSameDrive && !reusedExisting) {
+      bestEffortUnlink(createdTmp ? tmpDest : (createdDest ? dest : null), _unlink, _exists);
+    }
+    return { ok: false, error: err.message, code: err.code || null };
+  }
+}
 
 export const NormalizationState = {
   PENDING: 'PENDING',
@@ -150,10 +288,6 @@ export class NormalizationJournal {
     const _renameSync = fileOps.renameSync || fs.renameSync;
     const _existsSync = fileOps.existsSync || fs.existsSync;
     const _statSync = fileOps.statSync || fs.statSync;
-    const _copyFileSync = fileOps.copyFileSync || fs.copyFileSync;
-    const _mkdirSync = fileOps.mkdirSync || fs.mkdirSync;
-    const _readFileSync = fileOps.readFileSync || fs.readFileSync;
-    const _writeFileSync = fileOps.writeFileSync || fs.writeFileSync;
 
     let journal;
     try {
@@ -225,37 +359,17 @@ export class NormalizationJournal {
           if (_existsSync(oldPath)) {
             if (recordedBackupDir) {
               try {
-                _mkdirSync(recordedBackupDir, { recursive: true });
-                let dest = path.join(recordedBackupDir, `${base}${ext}.vreconder-old`);
-                if (_existsSync(dest)) dest = path.join(recordedBackupDir, `${base}.${Date.now()}${ext}.vreconder-old`);
-                try {
-                  _renameSync(oldPath, dest);
-                } catch (moveErr) {
-                  if (moveErr.code !== 'EXDEV') throw moveErr;
-                  _copyFileSync(oldPath, dest);
-                  _unlinkSync(oldPath);
-                }
-                const manifestPath = path.join(recordedBackupDir, 'backup_manifest.json');
-                let manifest = { version: 1, entries: {} };
-                if (_existsSync(manifestPath)) {
-                  try { manifest = JSON.parse(_readFileSync(manifestPath, 'utf8')); } catch (_) {}
-                }
-                const retainedAt = new Date().toISOString();
-                manifest.entries[canonical] = {
-                  originalPath: canonical,
-                  backupPath: dest,
-                  initialFingerprint: recordedFingerprint,
-                  replacementFingerprint,
-                  retainedAt
-                };
-                const tmp = `${manifestPath}.tmp`;
-                _writeFileSync(tmp, JSON.stringify(manifest, null, 2), 'utf8');
-                _renameSync(tmp, manifestPath);
-                action = 'finalized_verified_canonical_retained_backup_dir';
+                const moved = safeMoveBackupWithVerify({
+                  oldPath, originalPath: canonical, backupDir: recordedBackupDir,
+                  initialFingerprint: recordedFingerprint, replacementFingerprint,
+                  existingBackupPath: entryMeta.backupPath || null, fileOps
+                });
+                if (!moved.ok) throw new Error(moved.error);
+                action = moved.movedVia === 'reuse_verified'
+                  ? 'finalized_verified_canonical_backup_already_verified_cleaned_old'
+                  : 'finalized_verified_canonical_retained_backup_dir';
                 extraDoneMeta = {
-                  backupRetained: true,
-                  backupPath: dest,
-                  backupDir: recordedBackupDir,
+                  backupRetained: true, backupPath: moved.backupPath, backupDir: recordedBackupDir,
                   ...(recordedFingerprint ? { backupFingerprint: recordedFingerprint } : {})
                 };
               } catch (e) {

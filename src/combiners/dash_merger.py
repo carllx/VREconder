@@ -21,9 +21,11 @@ from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 import time
 try:
-    from utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+    from utils.media_gate import (MediaGateError, pre_encode_check, post_output_gate,
+                                  prepare_temp_output_path, publish_verified_output)
 except ImportError:
-    from src.utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+    from src.utils.media_gate import (MediaGateError, pre_encode_check, post_output_gate,
+                                      prepare_temp_output_path, publish_verified_output)
 
 class DashMerger:
     """DASH视频分段合并器"""
@@ -168,8 +170,10 @@ class DashMerger:
         """音频流修复（多策略尝试）"""
         try:
             pre_encode_check(input_file)
+            output_file.parent.mkdir(parents=True, exist_ok=True)
+            temp_output = prepare_temp_output_path(output_file, allow_overwrite=False, source_paths=[input_file])
         except MediaGateError as e:
-            self.logger.error(f"Pre-encode check failed: {e}")
+            self.logger.error(f"Pre-encode/output check failed: {e}")
             return False
 
         strategies = [
@@ -182,7 +186,7 @@ class DashMerger:
                     '-avoid_negative_ts', 'make_zero',
                     '-fflags', '+genpts',
                     '-movflags', '+faststart',
-                    '-y', str(output_file)
+                    '-y', str(temp_output)
                 ]
             },
             {
@@ -191,7 +195,7 @@ class DashMerger:
                     '-i', str(input_file),
                     '-c', 'copy',
                     '-movflags', '+faststart',
-                    '-y', str(output_file)
+                    '-y', str(temp_output)
                 ]
             },
             {
@@ -204,7 +208,7 @@ class DashMerger:
                     '-af', 'aresample=async=1',
                     '-avoid_negative_ts', 'make_zero',
                     '-movflags', '+faststart',
-                    '-y', str(output_file)
+                    '-y', str(temp_output)
                 ]
             },
             {
@@ -215,7 +219,7 @@ class DashMerger:
                     '-t', str(duration),
                     '-avoid_negative_ts', 'make_zero',
                     '-movflags', '+faststart',
-                    '-y', str(output_file)
+                    '-y', str(temp_output)
                 ]
             },
             {
@@ -227,46 +231,36 @@ class DashMerger:
                     '-b:a', '128k',
                     '-avoid_negative_ts', 'make_zero',
                     '-movflags', '+faststart',
-                    '-y', str(output_file)
+                    '-y', str(temp_output)
                 ]
             }
         ]
         
-        output_existed_before = output_file.exists()
-        can_unlink_failed = (not output_existed_before) and (
-            os.path.normcase(str(output_file.resolve(strict=False)))
-            != os.path.normcase(str(input_file.resolve(strict=False)))
-        )
-
         for strategy in strategies:
             self.logger.debug(f"Trying strategy: {strategy['name']}")
             try:
                 cmd = ['ffmpeg'] + strategy['args']
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=300  # 5分钟超时
-                )
-                
-                if result.returncode == 0 and output_file.exists() and output_file.stat().st_size > 0:
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+                if result.returncode == 0 and temp_output.exists() and temp_output.stat().st_size > 0:
+                    post_output_gate(
+                        temp_output, require_hvc1=True, require_faststart=True,
+                        remove_on_failure=True, source_paths=[input_file], existed_before=False,
+                    )
+                    publish_verified_output(temp_output, output_file, allow_overwrite=False, source_paths=[input_file])
                     self.logger.debug(f"Strategy '{strategy['name']}' succeeded")
                     return True
-                else:
-                    self.logger.debug(f"Strategy '{strategy['name']}' failed with return code {result.returncode}")
-                    if result.stderr:
-                        self.logger.debug(f"FFmpeg stderr: {result.stderr[:500]}")  # 只显示前500字符
-                    if can_unlink_failed and output_file.exists():
-                        output_file.unlink()
-                        
+                self.logger.debug(f"Strategy '{strategy['name']}' failed with return code {result.returncode}")
+                if result.stderr:
+                    self.logger.debug(f"FFmpeg stderr: {result.stderr[:500]}")
             except subprocess.TimeoutExpired:
                 self.logger.warning(f"Strategy '{strategy['name']}' timed out")
-                if can_unlink_failed and output_file.exists():
-                    output_file.unlink()
+            except MediaGateError as e:
+                self.logger.warning(f"Strategy '{strategy['name']}' gate failed: {e}")
             except Exception as e:
                 self.logger.warning(f"Strategy '{strategy['name']}' error: {e}")
-                if can_unlink_failed and output_file.exists():
-                    output_file.unlink()
+            finally:
+                if temp_output.exists():
+                    temp_output.unlink(missing_ok=True)
         
         self.logger.error("All repair strategies failed")
         return False
@@ -370,45 +364,36 @@ class DashMerger:
             # 最终合并
             if not output_file:
                 output_file = folder_path / f"{folder_path.name}.mp4"
-            output_existed_before = output_file.exists()
             source_paths = [p for group in m4s_groups.values() for p in group]
             init_file = folder_path / "init.mp4"
             if init_file.exists():
                 source_paths.append(init_file)
-            
-            if len(processed_files) == 1:
-                # 只有一个文件，直接移动
-                shutil.move(str(processed_files[0]), str(output_file))
-            else:
-                # 多个文件，使用ffmpeg concat
-                concat_file = temp_dir / "concat.txt"
-                with open(concat_file, 'w') as f:
-                    for file_path in processed_files:
-                        f.write(f"file '{file_path.absolute()}'\n")
-                
-                cmd = [
-                    'ffmpeg',
-                    '-f', 'concat',
-                    '-safe', '0',
-                    '-i', str(concat_file),
-                    '-c', 'copy',
-                    '-movflags', '+faststart',
-                    '-y', str(output_file)
-                ]
-                
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                if result.returncode != 0:
-                    self.logger.error(f"Final merge failed: {result.stderr}")
-                    return False
-            
-            post_output_gate(
-                output_file,
-                require_hvc1=True,
-                require_faststart=True,
-                remove_on_failure=True,
-                source_paths=source_paths,
-                existed_before=output_existed_before,
-            )
+            output_file.parent.mkdir(parents=True, exist_ok=True)
+            temp_output = prepare_temp_output_path(output_file, allow_overwrite=False, source_paths=source_paths)
+            try:
+                if len(processed_files) == 1:
+                    shutil.move(str(processed_files[0]), str(temp_output))
+                else:
+                    concat_file = temp_dir / "concat.txt"
+                    with open(concat_file, 'w') as f:
+                        for file_path in processed_files:
+                            f.write(f"file '{file_path.absolute()}'\n")
+                    cmd = [
+                        'ffmpeg', '-f', 'concat', '-safe', '0', '-i', str(concat_file),
+                        '-c', 'copy', '-movflags', '+faststart', '-y', str(temp_output)
+                    ]
+                    result = subprocess.run(cmd, capture_output=True, text=True)
+                    if result.returncode != 0:
+                        self.logger.error(f"Final merge failed: {result.stderr}")
+                        return False
+                post_output_gate(
+                    temp_output, require_hvc1=True, require_faststart=True,
+                    remove_on_failure=True, source_paths=source_paths, existed_before=False,
+                )
+                publish_verified_output(temp_output, output_file, allow_overwrite=False, source_paths=source_paths)
+            finally:
+                if temp_output.exists():
+                    temp_output.unlink(missing_ok=True)
             self.logger.info(f"Successfully merged to: {output_file}")
             return True
             

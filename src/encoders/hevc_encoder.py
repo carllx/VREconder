@@ -21,9 +21,21 @@ from .base_encoder import BaseEncoder
 from utils.resolve_path import resolve_path
 from utils.ffmpeg_detector import detect_ffmpeg_path
 try:
-    from utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+    from utils.media_gate import (
+        MediaGateError,
+        pre_encode_check,
+        post_output_gate,
+        prepare_temp_output_path,
+        publish_verified_output,
+    )
 except ImportError:
-    from src.utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+    from src.utils.media_gate import (
+        MediaGateError,
+        pre_encode_check,
+        post_output_gate,
+        prepare_temp_output_path,
+        publish_verified_output,
+    )
 
 
 class EncoderType(Enum):
@@ -223,15 +235,21 @@ class HEVCEncoder(BaseEncoder):
         if crf is None:
             crf = self.calculate_crf(resolution, "medium")
         
-        # Create output directory
+        # Create output directory and prepare temp sibling path before running FFmpeg
         output_file.parent.mkdir(parents=True, exist_ok=True)
-        output_existed_before = output_file.exists()
-        
-        # Build FFmpeg command
+        try:
+            temp_output = prepare_temp_output_path(
+                output_file, allow_overwrite=False, source_paths=[input_file]
+            )
+        except MediaGateError as e:
+            self.logger.error(f"[ERROR] Output path rejected: {e}")
+            return False
+
+        # Build FFmpeg command targeting temp output
         cmd = self._build_ffmpeg_command(
-            input_file, output_file, encoder_type, quality_preset, crf, force_4k
+            input_file, temp_output, encoder_type, quality_preset, crf, force_4k
         )
-        
+
         try:
             # Run FFmpeg
             start_time = time.time()
@@ -239,22 +257,28 @@ class HEVCEncoder(BaseEncoder):
             for line in process.stdout:
                 if progress_logger:
                     progress_logger.format_and_write(line)
-            process.wait()
+            returncode = process.wait()
             end_time = time.time()
-            
-            # Verify output
-            if output_file.exists() and output_file.stat().st_size > 0:
+
+            # Verify temp output then atomically publish
+            if returncode == 0 and temp_output.exists() and temp_output.stat().st_size > 0:
                 try:
                     post_output_gate(
-                        output_file,
+                        temp_output,
                         require_hvc1=True,
                         require_faststart=True,
                         remove_on_failure=True,
                         source_paths=[input_file],
-                        existed_before=output_existed_before,
+                        existed_before=False,
+                    )
+                    publish_verified_output(
+                        temp_output,
+                        output_file,
+                        allow_overwrite=False,
+                        source_paths=[input_file],
                     )
                 except MediaGateError as e:
-                    self.logger.error(f"[ERROR] Post-output gate failed: {e}")
+                    self.logger.error(f"[ERROR] Post-output gate/publish failed: {e}")
                     return False
                 self.logger.info(f"[SUCCESS] Encoding completed: {output_file}")
                 self.logger.info(f"   Duration: {end_time - start_time:.2f}s")
@@ -263,13 +287,16 @@ class HEVCEncoder(BaseEncoder):
             else:
                 self.logger.error("[ERROR] Encoding failed: Output file is empty or missing")
                 return False
-                
+
         except subprocess.CalledProcessError as e:
             self.logger.error(f"[ERROR] Encoding failed: {e.stderr}")
             return False
         except Exception as e:
             self.logger.error(f"[ERROR] Encoding failed: {e}")
             return False
+        finally:
+            if temp_output.exists():
+                temp_output.unlink(missing_ok=True)
     
     def _build_ffmpeg_command(self, input_file: Path, output_file: Path,
                              encoder_type: EncoderType, quality_preset: QualityPreset,

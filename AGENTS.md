@@ -30,3 +30,11 @@ Hand-written source/code files must not exceed **600 physical lines**, including
 - **Temporary worktrees only**: Create a temporary worktree only when parallel isolation is genuinely required (e.g., concurrent conflicting edits or isolated baseline comparison).
 - **Mandatory cleanup**: Before removing any temporary worktree, inspect untracked and ignored files (`git status --short --ignored`), back up any valuable/uncertain runtime or cert data, remove cleanly with `git worktree remove <path>` (without `--force` or `git clean` unless explicitly authorized), and preserve branches unless cleanup is requested.
 
+## Swarm collaboration rules
+
+- **Size to real complexity**: Only spin up parallel agents when tasks have cleanly disjoint file ownership. Keep short or single-seam tasks in one agent — **skip a dedicated `monitor` for short tasks**.
+- **Single-writer file ownership**: Assign each modified file to exactly one worker before launch; never overlap edits across workers.
+- **No duplicate verification**: Workers run only their own targeted unit/synthetic tests and report results. The `verifier` runs cross-worker integration regressions once (avoid having authors re-run the integration suite).
+- **Reuse cached facts & evidence**: Never rescan full media libraries on disk when `media_health_facts_cache.json` matches; distinguish scoped live-library subsets from global cache entries during reconciliation.
+- **Branch safety**: Before switching a primary workspace onto a branch checked out in a temporary worktree, release the branch lock first (via `git worktree remove` or `git switch --detach`).
+

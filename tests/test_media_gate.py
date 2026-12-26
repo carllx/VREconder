@@ -18,7 +18,9 @@ from src.utils.media_gate import (  # noqa: E402
     inspect_moov_placement,
     post_output_gate,
     pre_encode_check,
+    prepare_temp_output_path,
     probe_media_facts,
+    publish_verified_output,
 )
 
 
@@ -314,6 +316,138 @@ class TestMediaGate(unittest.TestCase):
                 existed_before=False,
             )
         self.assertFalse(missing.exists())
+
+    def test_prepare_temp_output_path_refuses_existing_output(self):
+        existing = self._write_mp4("already_here.mp4", moov_first=True)
+        original_bytes = existing.read_bytes()
+
+        with self.assertRaises(MediaGateError):
+            prepare_temp_output_path(existing, allow_overwrite=False)
+        self.assertEqual(existing.read_bytes(), original_bytes)
+
+        temp_path = prepare_temp_output_path(existing, allow_overwrite=True)
+        self.assertEqual(temp_path.parent, existing.parent)
+        self.assertTrue(temp_path.name.startswith(f".{existing.stem}.vreconder-tmp."))
+        self.assertEqual(temp_path.suffix, existing.suffix)
+        self.assertNotEqual(temp_path, existing)
+
+    def test_prepare_temp_output_path_refuses_same_as_source(self):
+        source = self._write_mp4("src.mp4", moov_first=True)
+        original_bytes = source.read_bytes()
+
+        with self.assertRaises(MediaGateError):
+            prepare_temp_output_path(source, allow_overwrite=True, source_paths=[source])
+        self.assertEqual(source.read_bytes(), original_bytes)
+
+    def test_publish_verified_output_refuses_existing_and_cleans_temp(self):
+        existing = self._write_mp4("dest_exists.mp4", moov_first=True)
+        original_bytes = existing.read_bytes()
+        temp_file = self._write_mp4(".dest_exists.vreconder-tmp.1.abc.mp4", moov_first=True)
+
+        with self.assertRaises(MediaGateError):
+            publish_verified_output(temp_file, existing, allow_overwrite=False)
+        self.assertFalse(temp_file.exists(), "Stale temp must be removed on refusal")
+        self.assertEqual(existing.read_bytes(), original_bytes)
+
+    def test_publish_verified_output_refuses_same_as_source_and_cleans_temp(self):
+        source = self._write_mp4("source_protected.mp4", moov_first=True)
+        original_bytes = source.read_bytes()
+        temp_file = self._write_mp4(".source_protected.vreconder-tmp.1.def.mp4", moov_first=True)
+
+        with self.assertRaises(MediaGateError):
+            publish_verified_output(
+                temp_file, source, allow_overwrite=True, source_paths=[source]
+            )
+        self.assertFalse(temp_file.exists(), "Stale temp must be removed on refusal")
+        self.assertEqual(source.read_bytes(), original_bytes)
+
+    @patch("src.utils.media_gate.subprocess.run")
+    def test_temp_gate_publish_success(self, mock_run):
+        source = self._write_mp4("input.mp4", moov_first=True)
+        dest = self.root / "output.mp4"
+        temp_path = prepare_temp_output_path(dest, allow_overwrite=False, source_paths=[source])
+        temp_path.write_bytes(self._write_mp4("valid_seed.mp4", moov_first=True).read_bytes())
+        expected_bytes = temp_path.read_bytes()
+
+        mock_run.return_value = MagicMock(
+            stdout=_ffprobe_stdout(codec_name="hevc", codec_tag_string="hvc1", has_audio=True),
+            returncode=0,
+        )
+
+        post_output_gate(
+            temp_path,
+            require_hvc1=True,
+            require_faststart=True,
+            remove_on_failure=True,
+            source_paths=[source],
+            existed_before=False,
+        )
+        published = publish_verified_output(
+            temp_path, dest, allow_overwrite=False, source_paths=[source]
+        )
+        self.assertEqual(published, dest)
+        self.assertTrue(dest.exists())
+        self.assertEqual(dest.read_bytes(), expected_bytes)
+        self.assertFalse(temp_path.exists())
+        self.assertTrue(source.exists())
+
+    @patch("src.utils.media_gate.subprocess.run")
+    def test_temp_gate_failure_cleans_temp_preserves_existing_and_source(self, mock_run):
+        source = self._write_mp4("src_keep.mp4", moov_first=True)
+        existing = self._write_mp4("existing_keep.mp4", moov_first=True)
+        existing_bytes = existing.read_bytes()
+        source_bytes = source.read_bytes()
+
+        temp_path = prepare_temp_output_path(
+            self.root / "fresh_out.mp4", allow_overwrite=False, source_paths=[source]
+        )
+        temp_path.write_bytes(self._write_mp4("bad_seed.mp4", moov_first=False).read_bytes())
+
+        mock_run.return_value = MagicMock(
+            stdout=_ffprobe_stdout(codec_name="hevc", codec_tag_string="hvc1"),
+            returncode=0,
+        )
+
+        with self.assertRaises(MediaGateError):
+            post_output_gate(
+                temp_path,
+                require_hvc1=True,
+                require_faststart=True,
+                remove_on_failure=True,
+                source_paths=[source],
+                existed_before=False,
+            )
+        self.assertFalse(temp_path.exists(), "Failed temp output must be removed")
+        self.assertEqual(existing.read_bytes(), existing_bytes)
+        self.assertEqual(source.read_bytes(), source_bytes)
+
+    def test_hevc_encoder_refuses_existing_or_source_before_ffmpeg(self):
+        src_dir = str(REPO_ROOT / "src")
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        from src.encoders.hevc_encoder import HEVCEncoder, EncoderType, QualityPreset
+
+        source = self._write_mp4("enc_src.mp4", moov_first=True)
+        existing = self._write_mp4("enc_existing.mp4", moov_first=True)
+        existing_bytes = existing.read_bytes()
+
+        encoder = object.__new__(HEVCEncoder)
+        encoder.logger = MagicMock()
+        encoder.ffmpeg_path = "ffmpeg"
+
+        with patch("src.encoders.hevc_encoder.pre_encode_check", return_value={"ok": True}), \
+             patch("src.encoders.hevc_encoder.subprocess.Popen") as mock_popen:
+            self.assertFalse(
+                encoder.encode_video(source, existing, EncoderType.LIBX265, QualityPreset.MEDIUM)
+            )
+            mock_popen.assert_not_called()
+            self.assertEqual(existing.read_bytes(), existing_bytes)
+
+            self.assertFalse(
+                encoder.encode_video(source, source, EncoderType.LIBX265, QualityPreset.MEDIUM)
+            )
+            mock_popen.assert_not_called()
+            self.assertTrue(source.exists())
 
 
 if __name__ == "__main__":

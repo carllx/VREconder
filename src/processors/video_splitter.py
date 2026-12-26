@@ -20,9 +20,21 @@ import threading
 from utils.dynamic_worker_pool import DynamicWorkerPool
 from utils.ffmpeg_detector import detect_ffmpeg_path
 try:
-    from utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+    from utils.media_gate import (
+        MediaGateError,
+        pre_encode_check,
+        post_output_gate,
+        prepare_temp_output_path,
+        publish_verified_output,
+    )
 except ImportError:
-    from src.utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+    from src.utils.media_gate import (
+        MediaGateError,
+        pre_encode_check,
+        post_output_gate,
+        prepare_temp_output_path,
+        publish_verified_output,
+    )
 
 
 @dataclass
@@ -152,10 +164,15 @@ class VideoSplitter:
         Returns:
             True if successful, False otherwise
         """
+        temp_output = None
         try:
             segment.status = "processing"
             self.logger.info(f"Processing segment {segment.segment_index}: {segment.start_time:.2f}s - {segment.end_time:.2f}s")
             pre_encode_check(segment.input_file)
+            segment.output_file.parent.mkdir(parents=True, exist_ok=True)
+            temp_output = prepare_temp_output_path(
+                segment.output_file, allow_overwrite=False, source_paths=[segment.input_file]
+            )
             
             if skip_encode:
                 # 只分割，不重新编码（快速模式）
@@ -167,7 +184,7 @@ class VideoSplitter:
                     '-i', str(segment.input_file),
                     '-c', 'copy',  # 直接复制，不重新编码
                     '-movflags', '+faststart',
-                    '-y', str(segment.output_file)
+                    '-y', str(temp_output)
                 ]
             else:
                 # 分割并重新编码（高质量模式）
@@ -189,29 +206,34 @@ class VideoSplitter:
                     '-tag:v', 'hvc1',
                     '-c:a', 'copy',
                     '-movflags', '+faststart',
-                    '-y', str(segment.output_file)
+                    '-y', str(temp_output)
                 ]
                 # hevc_nvenc 兼容参数
                 if encoder_type == 'hevc_nvenc':
                     cmd += ['-rc', 'vbr', '-cq', str(crf), '-b:v', '0', '-maxrate', '50M', '-bufsize', '100M']
             
             # Run FFmpeg
-            output_existed_before = segment.output_file.exists()
             process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, bufsize=1)
             for line in process.stdout:
                 if progress_logger:
                     progress_logger.format_and_write(line)
-            process.wait()
+            returncode = process.wait()
             
-            # Verify output file
-            if segment.output_file.exists() and segment.output_file.stat().st_size > 0:
+            # Verify temp output then atomically publish
+            if returncode == 0 and temp_output.exists() and temp_output.stat().st_size > 0:
                 post_output_gate(
-                    segment.output_file,
+                    temp_output,
                     require_hvc1=(not skip_encode),
                     require_faststart=True,
                     remove_on_failure=True,
                     source_paths=[segment.input_file],
-                    existed_before=output_existed_before,
+                    existed_before=False,
+                )
+                publish_verified_output(
+                    temp_output,
+                    segment.output_file,
+                    allow_overwrite=False,
+                    source_paths=[segment.input_file],
                 )
                 segment.status = "completed"
                 self.logger.info(f"[SUCCESS] Segment {segment.segment_index} completed: {segment.output_file}")
@@ -231,6 +253,9 @@ class VideoSplitter:
             segment.error_message = str(e)
             self.logger.error(f"[ERROR] Segment {segment.segment_index} failed: {segment.error_message}")
             return False
+        finally:
+            if temp_output is not None and temp_output.exists():
+                temp_output.unlink(missing_ok=True)
     
     @staticmethod
     def save_split_status(segments, status_json_path):
@@ -347,9 +372,15 @@ class VideoSplitter:
         # Sort segments by index
         completed_segments.sort(key=lambda s: s.segment_index)
         
+        temp_output = None
+        file_list_path = output_path.parent / "file_list.txt"
         try:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            segment_sources = [s.output_file for s in completed_segments] + [s.input_file for s in completed_segments]
+            temp_output = prepare_temp_output_path(
+                output_path, allow_overwrite=False, source_paths=segment_sources
+            )
             # Create file list for FFmpeg
-            file_list_path = output_path.parent / "file_list.txt"
             with open(file_list_path, 'w', encoding='utf-8') as f:
                 for segment in completed_segments:
                     f.write(f"file '{segment.output_file.absolute()}'\n")
@@ -363,25 +394,26 @@ class VideoSplitter:
                 '-c', 'copy',
                 '-movflags', '+faststart',
                 '-y',
-                str(output_path)
+                str(temp_output)
             ]
             
             # Run FFmpeg
-            output_existed_before = output_path.exists()
-            segment_sources = [s.output_file for s in completed_segments] + [s.input_file for s in completed_segments]
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            subprocess.run(cmd, capture_output=True, text=True, check=True)
             
-            # Clean up file list
-            file_list_path.unlink(missing_ok=True)
-            
-            if output_path.exists() and output_path.stat().st_size > 0:
+            if temp_output.exists() and temp_output.stat().st_size > 0:
                 post_output_gate(
-                    output_path,
+                    temp_output,
                     require_hvc1=True,
                     require_faststart=True,
                     remove_on_failure=True,
                     source_paths=segment_sources,
-                    existed_before=output_existed_before,
+                    existed_before=False,
+                )
+                publish_verified_output(
+                    temp_output,
+                    output_path,
+                    allow_overwrite=False,
+                    source_paths=segment_sources,
                 )
                 self.logger.info(f"✅ Merge completed: {output_path}")
                 return True
@@ -395,6 +427,10 @@ class VideoSplitter:
         except Exception as e:
             self.logger.error(f"❌ Merge failed: {e}")
             return False
+        finally:
+            file_list_path.unlink(missing_ok=True)
+            if temp_output is not None and temp_output.exists():
+                temp_output.unlink(missing_ok=True)
     
     def cleanup_segments(self, segments: List[SplitSegment]) -> int:
         """Clean up segment files.

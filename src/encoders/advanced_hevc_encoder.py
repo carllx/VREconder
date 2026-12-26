@@ -35,9 +35,11 @@ from .advanced_hevc_support import (
 from utils.resolve_path import resolve_path
 from utils.ffmpeg_detector import detect_ffmpeg_path
 try:
-    from utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+    from utils.media_gate import (MediaGateError, pre_encode_check, post_output_gate,
+                                  prepare_temp_output_path, publish_verified_output)
 except ImportError:
-    from src.utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+    from src.utils.media_gate import (MediaGateError, pre_encode_check, post_output_gate,
+                                      prepare_temp_output_path, publish_verified_output)
 
 
 class AdvancedHEVCEncoder(BaseEncoder):
@@ -325,9 +327,12 @@ class AdvancedHEVCEncoder(BaseEncoder):
         Returns:
             True if successful, False otherwise
         """
+        temp_output = None
         try:
             self.logger.info(f"开始编码: {input_path.name}")
             pre_encode_check(input_path)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_output = prepare_temp_output_path(output_path, allow_overwrite=False, source_paths=[input_path])
             
             # Get video info
             video_info = self.get_video_info(input_path)
@@ -385,31 +390,26 @@ class AdvancedHEVCEncoder(BaseEncoder):
                 '-movflags', encoding_params.movflags,
                 '-metadata', encoding_params.metadata,
                 '-stats',
-                '-y', str(output_path)
+                '-y', str(temp_output)
             ])
             
             # Execute encoding
             self.logger.debug(f"执行命令: {' '.join(cmd)}")
-            output_existed_before = output_path.exists()
-            
             start_time = time.time()
             process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, bufsize=1)
             for line in process.stdout:
                 if progress_logger:
                     progress_logger.format_and_write(line)
-            process.wait()
+            returncode = process.wait()
             end_time = time.time()
             
-            # Verify output
-            if output_path.exists() and output_path.stat().st_size > 0:
+            # Verify temp output then publish atomically
+            if returncode == 0 and temp_output.exists() and temp_output.stat().st_size > 0:
                 post_output_gate(
-                    output_path,
-                    require_hvc1=True,
-                    require_faststart=True,
-                    remove_on_failure=True,
-                    source_paths=[input_path],
-                    existed_before=output_existed_before,
+                    temp_output, require_hvc1=True, require_faststart=True,
+                    remove_on_failure=True, source_paths=[input_path], existed_before=False,
                 )
+                publish_verified_output(temp_output, output_path, allow_overwrite=False, source_paths=[input_path])
                 self.logger.info(f"✅ 编码完成: {output_path.name}")
                 self.logger.info(f"   用时: {end_time - start_time:.2f}秒")
                 self.logger.info(f"   输出大小: {output_path.stat().st_size / (1024*1024):.2f} MB")
@@ -424,6 +424,9 @@ class AdvancedHEVCEncoder(BaseEncoder):
         except Exception as e:
             self.logger.error(f"❌ 编码过程中发生错误: {e}")
             return False
+        finally:
+            if temp_output is not None and temp_output.exists():
+                temp_output.unlink(missing_ok=True)
     
     def batch_encode(self, input_dir: Path, output_dir: Path,
                     quality_level: QualityLevel = QualityLevel.HIGH,

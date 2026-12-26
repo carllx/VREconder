@@ -15,7 +15,12 @@ import {
   validateBatchProbeManifest,
   summarizeBatchProbeResults
 } from './src/server/batch-probe-manifest.mjs';
-import { createBatchProbeRunner } from './src/server/batch-probe-runner.mjs';
+import {
+  FAILURE_CATEGORIES,
+  buildPriorityProbeQueue,
+  classifyProbeFailure,
+  createBatchProbeRunner
+} from './src/server/batch-probe-runner.mjs';
 
 let passed = 0;
 let total = 0;
@@ -199,6 +204,165 @@ await test('runner keeps SSE clients and progress uninterrupted when an observer
   assert.ok(frames.some((f) => f.includes('event: batch_probe_started')));
   assert.ok(frames.some((f) => f.includes('event: batch_probe_sample_done')));
   assert.ok(frames.some((f) => f.includes('event: batch_probe_completed')));
+});
+
+await test('classifies structured failure categories across autoplay, transport, decode, timeout, and unknown', () => {
+  const errAutoplay = Object.assign(new Error('play() failed because user didn\'t interact'), { name: 'NotAllowedError' });
+  assert.equal(classifyProbeFailure(null, errAutoplay), FAILURE_CATEGORIES.AUTOPLAY_POLICY_BLOCKED);
+  assert.equal(classifyProbeFailure({ errorCode: 'AUTOPLAY_POLICY_BLOCKED' }), FAILURE_CATEGORIES.AUTOPLAY_POLICY_BLOCKED);
+
+  assert.equal(classifyProbeFailure({ rangeOk: false, errorCode: 'HTTP_503' }), FAILURE_CATEGORIES.TRANSPORT_ERROR);
+  assert.equal(classifyProbeFailure({ errorCode: 'MEDIA_ERR_NETWORK' }), FAILURE_CATEGORIES.TRANSPORT_ERROR);
+  assert.equal(classifyProbeFailure(null, new Error('ECONNRESET while streaming')), FAILURE_CATEGORIES.TRANSPORT_ERROR);
+
+  assert.equal(classifyProbeFailure({ errorCode: 'MEDIA_ERR_DECODE' }), FAILURE_CATEGORIES.DECODE_ERROR);
+  assert.equal(classifyProbeFailure({ errorCode: 'MEDIA_ERR_SRC_NOT_SUPPORTED' }), FAILURE_CATEGORIES.DECODE_ERROR);
+  assert.equal(classifyProbeFailure({ verdict: 'NO_VIDEO_FRAME', errorCode: 'ZERO_FRAMES' }), FAILURE_CATEGORIES.DECODE_ERROR);
+
+  assert.equal(classifyProbeFailure({ verdict: 'TIMEOUT', errorCode: 'PROBE_TIMEOUT' }), FAILURE_CATEGORIES.TIMEOUT);
+  assert.equal(classifyProbeFailure(null, Object.assign(new Error('slow'), { code: 'PROBE_TIMEOUT' })), FAILURE_CATEGORIES.TIMEOUT);
+
+  assert.equal(classifyProbeFailure({ verdict: 'FAIL', errorCode: 'WEIRD_STATE' }), FAILURE_CATEGORIES.UNKNOWN);
+  assert.equal(classifyProbeFailure(null, new Error('unexpected failure')), FAILURE_CATEGORIES.UNKNOWN);
+});
+
+await test('runner records decode metrics, deviceEnv, fingerprintId, failureCategory and never fabricates subjective fields', async () => {
+  const runner = createBatchProbeRunner({
+    items: [
+      makeSyntheticItem(1, { fingerprintId: 'fp_pass_01' }),
+      makeSyntheticItem(2, { fingerprintId: 'fp_auto_02' }),
+      makeSyntheticItem(3, { fingerprintId: 'fp_dec_03' })
+    ],
+    probeSample: async (entry) => {
+      if (entry.index === 0) {
+        return {
+          verdict: 'PASS_VIDEO',
+          fingerprintId: 'fp_pass_01',
+          videoWidth: 4320,
+          videoHeight: 2160,
+          rVFC: 12,
+          currentTime: 1.25,
+          readyState: 4,
+          durationSec: 120,
+          metadataLoaded: true,
+          sustainedPlaySec: 1.25,
+          seekRecovered: true,
+          deviceEnv: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X)', os: 'iOS', osVersion: '18.1' }
+        };
+      }
+      if (entry.index === 1) {
+        throw Object.assign(new Error('NotAllowedError: user gesture required'), { name: 'NotAllowedError' });
+      }
+      return {
+        verdict: 'FAIL',
+        fingerprintId: 'fp_dec_03',
+        errorCode: 'MEDIA_ERR_DECODE',
+        videoWidth: 3840,
+        videoHeight: 1920,
+        rvfcFrameCount: 0,
+        currentTimeSec: 0
+      };
+    }
+  });
+
+  const final = await runner.start();
+  const [passRec, autoRec, decRec] = final.results;
+
+  assert.equal(passRec.failureCategory, null);
+  assert.equal(passRec.fingerprintId, 'fp_pass_01');
+  assert.deepEqual(passRec.decode, {
+    videoWidth: 4320,
+    videoHeight: 2160,
+    rVFC: 12,
+    currentTime: 1.25,
+    readyState: 4,
+    durationSec: 120,
+    metadataLoaded: true
+  });
+  assert.equal(passRec.sustainedPlaySec, 1.25);
+  assert.equal(passRec.seekRecovered, true);
+  assert.equal(passRec.deviceEnv.os, 'iOS');
+  assert.equal(passRec.deviceEnv.osVersion, '18.1');
+
+  assert.equal(autoRec.verdict, PROBE_OUTCOMES.FAIL);
+  assert.equal(autoRec.failureCategory, FAILURE_CATEGORIES.AUTOPLAY_POLICY_BLOCKED);
+
+  assert.equal(decRec.verdict, PROBE_OUTCOMES.FAIL);
+  assert.equal(decRec.failureCategory, FAILURE_CATEGORIES.DECODE_ERROR);
+  assert.equal(decRec.mediaErrorCode, 'MEDIA_ERR_DECODE');
+  assert.equal(decRec.sustainedPlaySec, null);
+  assert.equal(decRec.seekRecovered, null);
+
+  for (const rec of final.results) {
+    assert.equal('audioAccepted' in rec, false);
+    assert.equal('comfortAccepted' in rec, false);
+    assert.equal('subjectiveAudioOk' in rec, false);
+    assert.equal('subjectiveComfortOk' in rec, false);
+  }
+});
+
+await test('runner resumes from checkpoint on disk and skips already-completed samples', async () => {
+  const tmpFile = path.join(os.tmpdir(), `batch-probe-resume-${Date.now()}.json`);
+  const items = [makeSyntheticItem(1), makeSyntheticItem(2), makeSyntheticItem(3), makeSyntheticItem(4)];
+  const manifest = buildBatchProbeManifest({ items, manifestId: 'resume_manifest_01' });
+
+  const seed = {
+    manifestId: manifest.manifestId,
+    status: 'PAUSED',
+    totalSamples: 4,
+    completedSamples: 2,
+    results: [
+      { index: 0, id: items[0].id, category: items[0].category, verdict: 'PASS_VIDEO', passed: true, timedOut: false, failureCategory: null, errorCode: null },
+      { index: 1, id: items[1].id, category: items[1].category, verdict: 'FAIL', passed: false, timedOut: false, failureCategory: 'TRANSPORT_ERROR', errorCode: 'HTTP_502' }
+    ]
+  };
+  fs.writeFileSync(tmpFile, JSON.stringify(seed, null, 2), 'utf8');
+
+  const executed = [];
+  const runner = createBatchProbeRunner({
+    manifest,
+    persistPath: tmpFile,
+    resumeFromCheckpoint: true,
+    probeSample: async (entry) => {
+      executed.push(entry.id);
+      return { verdict: 'PASS_VIDEO' };
+    }
+  });
+
+  const final = await runner.start();
+  assert.deepEqual(executed, [items[2].id, items[3].id]);
+  assert.equal(final.status, 'COMPLETED');
+  assert.equal(final.results.length, 4);
+  assert.equal(final.summary.passedCount, 3);
+  assert.equal(final.summary.failedCount, 1);
+  fs.rmSync(tmpFile, { force: true });
+});
+
+await test('buildPriorityProbeQueue orders 10 historical incomplete + 6 distinct 10-bit spec-group reps into 2 batches of 8', () => {
+  const historical = Array.from({ length: 12 }, (_, i) =>
+    makeSyntheticItem(i + 1, { id: `hist_${i + 1}`, fingerprintId: `fp_hist_${i + 1}` })
+  );
+  const tenBit = [
+    ...Array.from({ length: 6 }, (_, i) =>
+      makeSyntheticItem(100 + i, { id: `tenbit_g${i + 1}_a`, fingerprintId: `fp_10b_${i + 1}_a`, specGroup: `MAIN10_GROUP_${i + 1}` })
+    ),
+    makeSyntheticItem(200, { id: 'tenbit_g1_dup', fingerprintId: 'fp_10b_1_dup', specGroup: 'MAIN10_GROUP_1' }),
+    makeSyntheticItem(201, { id: 'tenbit_g7_extra', fingerprintId: 'fp_10b_7_extra', specGroup: 'MAIN10_GROUP_7' })
+  ];
+
+  const plan = buildPriorityProbeQueue({ historicalIncomplete: historical, tenBitRepresentatives: tenBit });
+  assert.equal(plan.historicalCount, 10);
+  assert.equal(plan.tenBitRepCount, 6);
+  assert.equal(plan.totalSelected, 16);
+  assert.equal(plan.batches.length, 2);
+  assert.equal(plan.batches[0].length, 8);
+  assert.equal(plan.batches[1].length, 8);
+  assert.ok(plan.queue.slice(0, 10).every((x) => x.priorityTier === 'HISTORICAL_INCOMPLETE'));
+  assert.ok(plan.queue.slice(10, 16).every((x) => x.priorityTier === 'TENBIT_SPEC_GROUP_REP'));
+  const groups = new Set(plan.queue.slice(10, 16).map((x) => x.specGroup));
+  assert.equal(groups.size, 6);
+  assert.equal(validateBatchProbeManifest(buildBatchProbeManifest({ items: plan.batches[0] })).valid, true);
+  assert.equal(validateBatchProbeManifest(buildBatchProbeManifest({ items: plan.batches[1] })).valid, true);
 });
 
 console.log(`All ${passed}/${total} batch-probe-manifest tests passed.`);

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getMediaFingerprint } from './src/normalization/fingerprint.mjs';
-import { NormalizationJournal, NormalizationState } from './src/normalization/journal.mjs';
+import { NormalizationJournal, NormalizationState, safeMoveBackupWithVerify } from './src/normalization/journal.mjs';
 import { NormalizationEngine, EngineStatus } from './src/normalization/normalization-engine.mjs';
 import { BatchNormalizationRunner, BatchStatus } from './src/normalization/batch-runner.mjs';
 import { evaluateBackupDirSafety } from './src/normalization/inventory-scanner.mjs';
@@ -345,6 +345,109 @@ async function runTests() {
   const t10BatchReport = await t10Runner.runQueue([{ fullPath: t10Sample }]);
   assert(t10BatchReport.status === BatchStatus.BLOCKED && String(t10BatchReport.blockReason).includes('BLOCKED_BACKUP_DIR_UNAVAILABLE'), 'BatchNormalizationRunner blocks before mutation when backupDir unavailable');
   assert(fs.readFileSync(t10Sample).equals(t10OrigBytes), 'Target file completely untouched after batch precheck block');
+
+  // Test 11: EXDEV copy interruption, ENOSPC, size mismatch, SHA-256 mismatch, and manifest write failure
+  console.log('\nTest 11: EXDEV cross-drive copy failures fail closed without deleting oldPath');
+  const makeExdevRename = (from, to) => {
+    if (String(from).endsWith('.vreconder-old') && String(to).endsWith('.vreconder-old')) {
+      const e = new Error('EXDEV: cross-device link not permitted');
+      e.code = 'EXDEV';
+      throw e;
+    }
+    return fs.renameSync(from, to);
+  };
+  const setupExdevCase = (name, payload = 'ORIGINAL_EXDEV_BACKUP_PAYLOAD_12345') => {
+    const dir = path.join(TEST_SCRATCH_DIR, `backups_${name}`);
+    fs.mkdirSync(dir, { recursive: true });
+    const sample = path.join(TEST_SCRATCH_DIR, `${name}.mp4`);
+    const oldP = path.join(TEST_SCRATCH_DIR, `.${name}.mp4.vreconder-old`);
+    fs.writeFileSync(sample, 'REPLACEMENT_BYTES');
+    fs.writeFileSync(oldP, payload);
+    const j = getJournal(name);
+    j.recordState(sample, NormalizationState.FINAL_VERIFIED, {
+      initialFingerprint: getMediaFingerprint(oldP),
+      replacementFingerprint: getMediaFingerprint(sample),
+      keepBackup: true,
+      backupDir: dir
+    });
+    return { dir, sample, oldP, j, payload };
+  };
+
+  // 11a: Copy interruption (partial bytes left on disk, throws EIO)
+  const t11a = setupExdevCase('t11a_interrupted');
+  const r11a = t11a.j.recoverOnStartup({
+    renameSync: makeExdevRename,
+    copyFileSync: (_src, dst) => { fs.writeFileSync(dst, 'PARTIAL'); throw new Error('EIO: copy interrupted'); }
+  });
+  assert(r11a.ok === false && t11a.j.getEntry(t11a.sample).currentState === NormalizationState.RECOVERY_REQUIRED, '11a copy interruption -> RECOVERY_REQUIRED');
+  assert(fs.existsSync(t11a.oldP) && fs.readFileSync(t11a.oldP, 'utf8') === t11a.payload, '11a oldPath preserved intact');
+  assert(fs.readdirSync(t11a.dir).length === 0, '11a incomplete temp copy cleaned up');
+
+  // 11b: ENOSPC disk full during copy
+  const t11b = setupExdevCase('t11b_enospc');
+  const r11b = t11b.j.recoverOnStartup({
+    renameSync: makeExdevRename,
+    copyFileSync: (_src, dst) => { fs.writeFileSync(dst, 'PART'); const e = new Error('ENOSPC: no space left on device'); e.code = 'ENOSPC'; throw e; }
+  });
+  assert(r11b.ok === false && t11b.j.getEntry(t11b.sample).currentState === NormalizationState.RECOVERY_REQUIRED, '11b ENOSPC -> RECOVERY_REQUIRED');
+  assert(fs.existsSync(t11b.oldP) && fs.readFileSync(t11b.oldP, 'utf8') === t11b.payload, '11b oldPath preserved intact');
+  assert(fs.readdirSync(t11b.dir).length === 0, '11b incomplete temp copy cleaned up');
+
+  // 11c: Size mismatch (silent truncation)
+  const t11c = setupExdevCase('t11c_size_mismatch');
+  const r11c = t11c.j.recoverOnStartup({
+    renameSync: makeExdevRename,
+    copyFileSync: (src, dst) => fs.writeFileSync(dst, fs.readFileSync(src).subarray(0, 5))
+  });
+  assert(r11c.ok === false && String(r11c.actions[0]?.action).includes('BACKUP_SIZE_MISMATCH'), '11c size mismatch fails closed');
+  assert(fs.existsSync(t11c.oldP) && fs.readdirSync(t11c.dir).length === 0, '11c oldPath intact and truncated copy removed');
+
+  // 11d: SHA-256 mismatch (same size, flipped byte)
+  const t11d = setupExdevCase('t11d_sha256_mismatch', 'ORIGINAL_BYTES_1234');
+  const r11d = t11d.j.recoverOnStartup({
+    renameSync: makeExdevRename,
+    copyFileSync: (src, dst) => { const b = Buffer.from(fs.readFileSync(src)); b[0] ^= 0xff; fs.writeFileSync(dst, b); }
+  });
+  assert(r11d.ok === false && String(r11d.actions[0]?.action).includes('BACKUP_SHA256_MISMATCH'), '11d SHA-256 mismatch fails closed');
+  assert(fs.existsSync(t11d.oldP) && fs.readFileSync(t11d.oldP, 'utf8') === t11d.payload, '11d oldPath intact');
+  assert(fs.readdirSync(t11d.dir).length === 0, '11d corrupted temp copy removed');
+
+  // 11e: Manifest write failure on EXDEV removes fresh copy and keeps oldPath intact
+  const t11e = setupExdevCase('t11e_manifest_fail');
+  const r11e = t11e.j.recoverOnStartup({
+    renameSync: makeExdevRename,
+    writeFileSync: (p, data, enc) => {
+      if (String(p).includes('backup_manifest.json')) throw new Error('EIO: manifest write failed');
+      return fs.writeFileSync(p, data, enc);
+    }
+  });
+  assert(r11e.ok === false && t11e.j.getEntry(t11e.sample).currentState === NormalizationState.RECOVERY_REQUIRED, '11e EXDEV manifest failure -> RECOVERY_REQUIRED');
+  assert(fs.existsSync(t11e.oldP) && fs.readFileSync(t11e.oldP, 'utf8') === t11e.payload, '11e oldPath NOT unlinked when manifest fails');
+  assert(fs.readdirSync(t11e.dir).length === 0, '11e freshly copied dest cleaned up on manifest failure');
+
+  // 11f: Valid EXDEV copy -> verifies size + SHA-256 + manifest -> unlinks oldPath, and repeated recovery is idempotent
+  const t11f = setupExdevCase('t11f_exdev_ok');
+  const r11f = t11f.j.recoverOnStartup({ renameSync: makeExdevRename });
+  assert(r11f.ok === true && r11f.status === 'RECOVERED_SAFE', '11f valid EXDEV copy recovers to RECOVERED_SAFE');
+  assert(!fs.existsSync(t11f.oldP), '11f oldPath unlinked only after verified copy + manifest');
+  const t11fEntry = t11f.j.getEntry(t11f.sample);
+  const t11fManifest = JSON.parse(fs.readFileSync(path.join(t11f.dir, 'backup_manifest.json'), 'utf8'));
+  assert(t11fEntry.currentState === NormalizationState.DONE && Boolean(t11fManifest.entries?.[path.normalize(path.resolve(t11f.sample))]?.sha256), '11f DONE with sha256 persisted in manifest');
+  const r11fAgain = t11f.j.recoverOnStartup({ renameSync: makeExdevRename });
+  assert(r11fAgain.ok === true && r11fAgain.actions.length === 0, '11f repeated recoverOnStartup is idempotent');
+
+  // 11g: Idempotent recovery when backupPath already exists & matches oldPath (crash before unlink)
+  const t11g = setupExdevCase('t11g_idempotent_reuse');
+  const t11gExisting = path.join(t11g.dir, 't11g_idempotent_reuse.mp4.vreconder-old');
+  fs.copyFileSync(t11g.oldP, t11gExisting);
+  t11g.j.recordState(t11g.sample, NormalizationState.CLEANUP_PENDING, { backupPath: t11gExisting });
+  const r11g = t11g.j.recoverOnStartup({ renameSync: makeExdevRename });
+  assert(r11g.ok === true && r11g.actions[0]?.action === 'finalized_verified_canonical_backup_already_verified_cleaned_old', '11g reuses verified existing backup and cleans oldPath');
+  assert(!fs.existsSync(t11g.oldP) && fs.readdirSync(t11g.dir).filter(f => f.endsWith('.vreconder-old')).length === 1, '11g no duplicate backup created');
+
+  // 11h: safeMoveBackupWithVerify fails closed with ENOENT when oldPath missing
+  const r11h = safeMoveBackupWithVerify({ oldPath: path.join(TEST_SCRATCH_DIR, 'missing.old'), originalPath: t11f.sample, backupDir: t11f.dir });
+  assert(r11h.ok === false && r11h.code === 'ENOENT', '11h missing oldPath fails closed');
 
   console.log('\n============================================================');
   console.log(`📊 BACKUP RETENTION TEST RESULTS: ${passedTests} / ${totalTests} PASSED`);

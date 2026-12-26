@@ -14,6 +14,7 @@ import logging
 import os
 import struct
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Union
 
@@ -284,6 +285,86 @@ def _safe_remove_rejected_output(
     except OSError as unlink_err:
         logger.warning(f"Failed to remove rejected output {file_path}: {unlink_err}")
         return False
+
+
+def prepare_temp_output_path(
+    output_path: Union[str, Path],
+    allow_overwrite: bool = False,
+    source_paths: Optional[Iterable[Union[str, Path]]] = None,
+) -> Path:
+    """Validate destination safety and return a unique sibling temp path.
+
+    Refuses (raises MediaGateError) BEFORE FFmpeg runs if output_path resolves
+    to any source_path or already exists when allow_overwrite is False.
+    """
+    target = Path(output_path)
+    if source_paths:
+        for src in source_paths:
+            if src is None:
+                continue
+            src_path = Path(src)
+            if _paths_refer_to_same_file(target, src_path):
+                raise MediaGateError(
+                    f"Refusing output path that matches source path {src_path}: {target}"
+                )
+
+    if target.exists() and not allow_overwrite:
+        raise MediaGateError(
+            f"Refusing to overwrite existing output file: {target}"
+        )
+
+    temp_name = f".{target.stem}.vreconder-tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}{target.suffix}"
+    return target.parent / temp_name
+
+
+def publish_verified_output(
+    temp_path: Union[str, Path],
+    output_path: Union[str, Path],
+    allow_overwrite: bool = False,
+    source_paths: Optional[Iterable[Union[str, Path]]] = None,
+) -> Path:
+    """Atomically promote a verified temp output to output_path.
+
+    Refuses (and removes temp_path safely) if output_path matches any
+    source_path or already exists when allow_overwrite is False.
+    """
+    src_temp = Path(temp_path)
+    target = Path(output_path)
+    protected_paths = list(source_paths or []) + [target]
+
+    if source_paths:
+        for src in source_paths:
+            if src is None:
+                continue
+            src_path = Path(src)
+            if _paths_refer_to_same_file(target, src_path):
+                _safe_remove_rejected_output(
+                    src_temp, source_paths=protected_paths, existed_before=False
+                )
+                raise MediaGateError(
+                    f"Refusing to publish output over source path {src_path}: {target}"
+                )
+
+    if target.exists() and not allow_overwrite:
+        _safe_remove_rejected_output(
+            src_temp, source_paths=protected_paths, existed_before=False
+        )
+        raise MediaGateError(
+            f"Refusing to overwrite existing output file: {target}"
+        )
+
+    if not src_temp.exists() or src_temp.stat().st_size <= 0:
+        raise MediaGateError(f"Verified temp output is missing or empty: {src_temp}")
+
+    try:
+        os.replace(src_temp, target)
+    except OSError as exc:
+        _safe_remove_rejected_output(
+            src_temp, source_paths=protected_paths, existed_before=False
+        )
+        raise MediaGateError(f"Failed to publish verified output to {target}: {exc}") from exc
+
+    return target
 
 
 def post_output_gate(

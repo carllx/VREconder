@@ -15,16 +15,29 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 from utils.progress_monitor import ProgressLogger
 try:
-    from utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+    from utils.media_gate import (
+        MediaGateError,
+        pre_encode_check,
+        post_output_gate,
+        prepare_temp_output_path,
+        publish_verified_output,
+    )
 except ImportError:
-    from src.utils.media_gate import MediaGateError, pre_encode_check, post_output_gate
+    from src.utils.media_gate import (
+        MediaGateError,
+        pre_encode_check,
+        post_output_gate,
+        prepare_temp_output_path,
+        publish_verified_output,
+    )
 
 def split_encode_merge(config, input_file, output_file, segment_duration, encoder_type, quality_preset, max_workers, temp_dir, skip_split_encode=False, force_4k=False):
     logger = logging.getLogger(__name__)
     try:
         pre_encode_check(input_file)
+        prepare_temp_output_path(output_file, allow_overwrite=False, source_paths=[input_file])
     except MediaGateError as e:
-        logger.error(f"Pre-encode check failed: {e}")
+        logger.error(f"Pre-encode/output check failed: {e}")
         return False
     splitter = VideoSplitter(config)
     encoder = HEVCEncoder(config)
@@ -173,31 +186,48 @@ def split_encode_merge(config, input_file, output_file, segment_duration, encode
         for ef in encoded_files:
             escaped_ef = ef.replace("\\", "/").replace("'", "'\\''")
             f.write(f"file '{escaped_ef}'\n")
+    merge_sources = [input_file] + [Path(ef) for ef in encoded_files]
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        temp_output = prepare_temp_output_path(
+            output_file, allow_overwrite=False, source_paths=merge_sources
+        )
+    except MediaGateError as e:
+        logger.error(f"Output path rejected: {e}")
+        return False
     merge_cmd = [
         'ffmpeg', '-y', '-f', 'concat', '-safe', '0',
-        '-i', str(concat_list), '-c', 'copy', '-movflags', '+faststart', str(output_file)
+        '-i', str(concat_list), '-c', 'copy', '-movflags', '+faststart', str(temp_output)
     ]
-    output_existed_before = output_file.exists()
     import subprocess
-    result = subprocess.run(merge_cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        logger.error(f"合并失败: {result.stderr}")
-        return False
-    if not output_file.exists() or output_file.stat().st_size == 0:
-        logger.error("合并失败: 输出文件为空或未生成")
-        return False
     try:
+        result = subprocess.run(merge_cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            logger.error(f"合并失败: {result.stderr}")
+            return False
+        if not temp_output.exists() or temp_output.stat().st_size == 0:
+            logger.error("合并失败: 输出文件为空或未生成")
+            return False
         post_output_gate(
-            output_file,
+            temp_output,
             require_hvc1=True,
             require_faststart=True,
             remove_on_failure=True,
-            source_paths=[input_file] + [Path(ef) for ef in encoded_files],
-            existed_before=output_existed_before,
+            source_paths=merge_sources,
+            existed_before=False,
+        )
+        publish_verified_output(
+            temp_output,
+            output_file,
+            allow_overwrite=False,
+            source_paths=merge_sources,
         )
     except MediaGateError as e:
-        logger.error(f"Post-output gate failed: {e}")
+        logger.error(f"Post-output gate/publish failed: {e}")
         return False
+    finally:
+        if temp_output.exists():
+            temp_output.unlink(missing_ok=True)
     logger.info(f"合并完成: {output_file}")
     return True
 

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { NormalizationJournal, NormalizationState } from './journal.mjs';
+import { NormalizationJournal, NormalizationState, safeMoveBackupWithVerify } from './journal.mjs';
 import { getDiskFreeSpace, evaluateBackupDirSafety } from './inventory-scanner.mjs';
 import { probeMediaFacts } from './ffprobe-facts.mjs';
 import { getMediaFingerprint, isFingerprintValid } from './fingerprint.mjs';
@@ -205,38 +205,21 @@ export class NormalizationEngine {
   _retainBackup(job, replacementFingerprint) {
     const f = this.fileOps;
     const existsFn = f.existsSync || fs.existsSync;
-    const renameFn = f.renameSync || fs.renameSync;
     const retainedAt = new Date().toISOString();
     if (!existsFn(job.oldPath)) return { ok: false, error: 'Original backup missing before retention' };
 
-    let backupPath = job.oldPath;
-    if (this.backupDir) {
-      (f.mkdirSync || fs.mkdirSync)(this.backupDir, { recursive: true });
-      const ext = path.extname(job.originalPath);
-      const base = path.basename(job.originalPath, ext);
-      let dest = path.join(this.backupDir, `${base}${ext}.vreconder-old`);
-      if (existsFn(dest)) dest = path.join(this.backupDir, `${base}.${Date.now()}${ext}.vreconder-old`);
-      try {
-        renameFn(job.oldPath, dest);
-      } catch (err) {
-        if (err.code !== 'EXDEV') return { ok: false, error: err.message };
-        (f.copyFileSync || fs.copyFileSync)(job.oldPath, dest);
-        (f.unlinkSync || fs.unlinkSync)(job.oldPath);
-      }
-      backupPath = dest;
-      const manifestPath = path.join(this.backupDir, 'backup_manifest.json');
-      let manifest = { version: 1, entries: {} };
-      if (existsFn(manifestPath)) {
-        try { manifest = JSON.parse((f.readFileSync || fs.readFileSync)(manifestPath, 'utf8')); } catch (_) {}
-      }
-      manifest.entries[job.originalPath] = {
-        originalPath: job.originalPath, backupPath, initialFingerprint: job.initialFingerprint, replacementFingerprint, retainedAt
-      };
-      const tmp = `${manifestPath}.tmp`;
-      (f.writeFileSync || fs.writeFileSync)(tmp, JSON.stringify(manifest, null, 2), 'utf8');
-      renameFn(tmp, manifestPath);
+    if (!this.backupDir) {
+      return { ok: true, backupPath: job.oldPath, retainedAt };
     }
-    return { ok: true, backupPath, retainedAt };
+    return safeMoveBackupWithVerify({
+      oldPath: job.oldPath,
+      originalPath: job.originalPath,
+      backupDir: this.backupDir,
+      initialFingerprint: job.initialFingerprint,
+      replacementFingerprint,
+      retainedAt,
+      fileOps: f
+    });
   }
 
   async processCandidate(originalPath) {
