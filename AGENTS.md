@@ -38,3 +38,7 @@ Hand-written source/code files must not exceed **600 physical lines**, including
 - **Reuse cached facts & evidence**: Never rescan full media libraries on disk when `media_health_facts_cache.json` matches; distinguish scoped live-library subsets from global cache entries during reconciliation.
 - **Branch safety**: Before switching a primary workspace onto a branch checked out in a temporary worktree, release the branch lock first (via `git worktree remove` or `git switch --detach`).
 
+
+## Project continuity
+
+Read the current section of [HANDOFF.md](HANDOFF.md) on takeover. Follow its issue links for the task at hand and check live refs before acting. When a decision, blocker, verification result or next owner changes, update that section in the same work unit. Keep it short, replace stale status, and distinguish isolated tests, deployed behavior and owner feedback. Link existing issues before proposing new ones. Keep private paths, media identifiers, credentials and raw logs out of updates.
