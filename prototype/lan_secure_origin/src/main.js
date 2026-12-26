@@ -324,9 +324,13 @@ async function bootstrapApp() {
     const queueResult = await pilotQueueClient.loadFrozenQueue({ mode: 'UNWATCHED_FIRST', seed: 1 });
     if (queueResult && queueResult.ok && Array.isArray(queueResult.items) && queueResult.items.length > 0) {
       applyQueueToPlayer(queueResult.items);
-      await mediaController.selectVideo(queueResult.items[0].relPath);
+      const sel = await mediaController.selectVideo(queueResult.items[0].relPath);
+      if (sel && sel.allowed === false) showError('当前视频暂不可直接播放（未通过兼容性准入），请在控制器切换下一部');
+    } else if (queueResult && queueResult.status === 401) {
+      showError('设备未授权（401），请通过可信配对入口重新连接');
     } else {
       await mediaController.loadVideoList();
+      if (!state.videoList || state.videoList.length === 0) showError('当前媒体库暂无可播放视频，请检查 Render 目录');
     }
   } else {
     await mediaController.loadVideoList();
@@ -338,6 +342,7 @@ async function bootstrapApp() {
   }
 }
 bootstrapApp().catch((err) => {
+  showError('连接服务器失败，请确认与电脑在同一局域网并已信任证书');
   remoteLog('ERROR', 'BOOTSTRAP_ERROR', { error: err && err.message ? err.message : String(err), ...getDiagnosticContext() });
 });
 
@@ -406,13 +411,12 @@ function enterVRMode() {
     return;
   }
 
-  if (state.calibrationStage === 'A') state.calibrationStage = 'B';
   if (vrRenderer) vrRenderer.sceneType = (state.calibrationStage === 'C') ? 0 : 1;
 
   state.inVR = true;
   calibrationUI.currentMode = 'vr';
   if (stageBanner) stageBanner.classList.add('hidden');
-  showFeedbackToast(`🛡️ VR Armed: Stage ${state.calibrationStage}`);
+  showFeedbackToast(`🛡️ 已进入 VR (Stage ${state.calibrationStage})`);
   remoteLog('INFO', 'Entered VR Mode', { stage: state.calibrationStage, isArmed: state.isArmed });
 }
 

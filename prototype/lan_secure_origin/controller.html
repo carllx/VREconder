@@ -84,7 +84,7 @@
     <div class="card">
       <div style="font-size:0.8rem; font-weight:700; color:var(--muted); text-transform:uppercase;">1. Active Calibration Stage</div>
       <div class="stage-grid">
-        <button class="stage-btn active" id="btnStageA" onclick="setStage('A')">
+        <button class="stage-btn" id="btnStageA" onclick="setStage('A')">
           Stage A: Video Mapping<br>
           <span style="font-size:0.68rem; font-weight:normal; opacity:0.85;">Flat Diagnostic (No Optics)</span>
         </button>
@@ -92,13 +92,16 @@
           Stage B: Viewer Calibration<br>
           <span style="font-size:0.68rem; font-weight:normal; opacity:0.85;">Live Tuning (Grid / Video+Grid)</span>
         </button>
-        <button class="stage-btn" id="btnStageC" onclick="setStage('C')">
-          Stage C: Verification<br>
+        <button class="stage-btn active" id="btnStageC" onclick="setStage('C')">
+          Stage C: 正常观看模式<br>
           <span style="font-size:0.68rem; font-weight:normal; opacity:0.85;">Real Video (Locked Optics)</span>
         </button>
       </div>
     </div>
 
+    <details id="advancedCalibrationDetails" style="margin-bottom:12px;">
+      <summary style="cursor:pointer; padding:10px 14px; background:#1e293b; border:1px solid #334155; border-radius:8px; font-weight:700; color:#94a3b8; font-size:0.85rem;">⚙️ 高级校准设置（Stage A 视频映射 / Stage B 光学调参 — 日常观看无需展开）</summary>
+      <div style="margin-top:8px;">
     <!-- Stage A: Diagnostic Tools & Video Mapping Panel -->
     <div class="card" id="cardStageA">
       <div style="display:flex; justify-content:space-between; align-items:center;">
@@ -279,6 +282,8 @@
         </div>
       </div>
     </div>
+      </div>
+    </details>
 
     <!-- Performance Diagnostics & A/B Mode Selector (Issue #14) -->
     <div class="card" id="cardPerformance">

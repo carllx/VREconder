@@ -15,7 +15,7 @@ export const state = {
   uiIsDirty: true,
 
   // Staged Calibration Workflow: 'A' (Source Geometry), 'B' (Viewer Optics), 'C' (Real Video Verification)
-  calibrationStage: 'A',
+  calibrationStage: 'C',
   pcConnected: false,
   isArmed: false,
   showReferenceGrid: false, // Verification-only Reference Grid in Stage C / Video+Grid

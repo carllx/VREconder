@@ -31,7 +31,7 @@
        - `wt-render` 已 `git switch --detach` 保留为回滚树（未删除）；主目录 `E:\PROJECTS\VREconder` 已非强制切换至 `feat/issue-34-render-usability-v0.1`。
        - 已合并两份停写 `ledger.journal.ndjson`（**`873/873` 唯一事件**）及 `18444` 仅 **2 条**真实非测试注册记录（排除 `9` 份测试副本），复用可信 Root CA/TLS 证书至 `prototype/lan_secure_origin/certs/`。
        - 统一正式服务已通过 `scripts/start-unified-render.mjs` 在 `8080/8443` 启动（默认 `G:\Media\VR\Render`）：实测 **TLS 通过、`/api/videos` `200`（`619` 部）、`/api/profiles` `200`、新增 `16/16` 全部 `HTTP 206`**。
-       - **保留边界**：未删除 `pilot6` 原片备份（`8.30 GiB`）、未删除 `wt-render` 回滚树、未执行 307 部批量替换、未合并 `master`。
+       - **日常观看模式默认 Stage C 修复（已上线，免重启生效）**：针对归位后反馈「iPhone 无画面、Controller 显示 Offline/Unarmed」定位两处根因——(1) `state.js`/`controller-app.js` 默认 `calibrationStage: 'A'` 且 `main.js` 进入 VR 时自动切到 `B`（网格 `sceneType=1`）而非 `C`（实片 `sceneType=0`）；(2) 未配对或首次加载未通过准入的视频会静默停在黑屏。现已默认统一为 **Stage C 正常观看模式**（保留 Stage A/B 全部校准功能收纳于可展开的 `<details id="advancedCalibrationDetails">`），`index.html` 提供清晰 **「▶️ 开始观看 VR（一次授权并播放）」** 与明确中文错误提示（未授权/无视频/连接失败/播放被阻），缓存版本号已升级为 `v=20261226_v1`。
 2. **并行补齐实际接入**。增量入库和内容身份模块已做隔离测试，受控服务尚未默认接入。验证真实 Controller 选目录、下载完成、下次刷新、重启、改名移动后历史与偏好连续性。未变文件复用缓存。重封装仍判新资产，先定显式关联和回滚，重编码与剪辑不自动继承。续播位置待验证。
 3. **主目录归位与恢复**。维护窗口另行授权。先核对启动依赖、证书、备份与恢复；停写后做一致性备份。优先在临时树干净且已保存时 detach 释放分支，保留回滚树至主目录复验成功。先提报 3–5 部匹配样本、跨盘备份空间及还原证据。真实替换、清理副本、删除工作树和合并各自按授权进行。不得整批放行。
 4. **设计由 Browser Lead 牵头**。复用 [访谈决策与设计记录](docs/design/iphone-playlist-and-auto-classification.md)，先对照下表；确认后将决定、验收条件与证据回填对应 Issue。原型、权重、图片来源未定。生产 Stash 接入仍待证据。

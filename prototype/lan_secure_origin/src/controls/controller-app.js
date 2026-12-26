@@ -4,7 +4,7 @@
 // ==========================================
 import { initPilotPanel } from './controller-pilot-panel.js';
 
-export let currentStage = 'A';
+export let currentStage = 'C';
 export let currentVisualMode = 'grid_only';
 export let lensEnabled = false;
 export let isArmed = false;
@@ -564,7 +564,7 @@ loadVideoList();
 initTimelineScrubber(sendControl);
 initMediaRootController();
 initPilotPanel();
-applyStageLocks('A');
+applyStageLocks('C');
 
 setInterval(async () => {
   try {

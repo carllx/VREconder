@@ -48,13 +48,13 @@
 
   <video id="sourceVideo" playsinline preload="auto" crossorigin="anonymous" loop></video>
 
-  <!-- Minimal Floating Banner in Stage A (Non-obstructive) -->
+  <!-- Minimal Floating Banner (Default Stage C Viewing Mode) -->
   <div id="stageBanner">
     <button id="btnEnterVR" class="arm-btn">
-      <span>🛡️ 授权传感器并进入 VR (Arm & Enter VR)</span>
+      <span>▶️ 开始观看 VR（一次授权并播放）</span>
     </button>
     <button id="btnStageSound" class="arm-btn" style="background:#334155; padding:6px 12px; font-size:0.78rem;">🔊 Sound ON</button>
-    <div id="stageStatusText">Stage A: Flat Diagnostic (Unobstructed) | Controlled via PC</div>
+    <div id="stageStatusText">Stage C: 正常观看模式 | 自动加载已保存配置</div>
   </div>
 
   <!-- In-VR Floating Emergency Bar -->
@@ -69,6 +69,6 @@
   <!-- Hidden Focus Trap for Bluetooth Keyboard/HID Controller on iOS Safari -->
   <input id="controllerFocusTrap" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" inputmode="none" style="position:fixed; top:0; left:0; width:1px; height:1px; opacity:0.01; border:none; outline:none; pointer-events:auto;" aria-hidden="true">
 
-  <script type="module" src="./src/main.js?v=20260824_v5" crossorigin="anonymous"></script>
+  <script type="module" src="./src/main.js?v=20261226_v1" crossorigin="anonymous"></script>
 </body>
 </html>
