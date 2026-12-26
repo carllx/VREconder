@@ -259,6 +259,7 @@ export function createBatchProbeRunner({
   yieldBetweenSamplesMs = 0,
   persistPath = null,
   resumeFromCheckpoint = false,
+  disableRunnerTimeout = false,
   sseClients = null,
   onProgress = null,
   onPersist = null,
@@ -337,7 +338,12 @@ export function createBatchProbeRunner({
       const startedMs = Date.now();
       let outcome;
       try {
-        outcome = normalizeOutcome(await runSampleWithTimeout(entry, probeSample, timeoutMs), null, entry);
+        if (disableRunnerTimeout) {
+          const ctrl = new AbortController();
+          outcome = normalizeOutcome(await probeSample(entry, { signal: ctrl.signal }), null, entry);
+        } else {
+          outcome = normalizeOutcome(await runSampleWithTimeout(entry, probeSample, timeoutMs), null, entry);
+        }
       } catch (err) {
         outcome = normalizeOutcome(null, err, entry);
       }

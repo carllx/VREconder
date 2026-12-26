@@ -7,11 +7,13 @@
 让 iPhone Safari 用户在头显内持续观看、拖动、听到声音、用手柄切片，坏片也能跳过。以新增可正常观看的原片数衡量恢复效果。以下本机数字和测试均来自 IDE 报告。
 
 1. **先做真机验证**。Render 619 部已盘点，238 部获准入，另有 48 部 8-bit 候选、265 部 10-bit 待测、10 部历史证据不足、5 部规格未认证、53 部复杂媒体。
-   - **最新真机实测重大进展（`18445` 隔离探测，`iOS 18.7` Safari）**：**7/7** 项历史证据不足的 `10-bit Main 10` `hvc1` 文件（含 **`8192×4096` 8K**、`4320×2160`、`3840×1920`、`3024×1512`、`2880×1440`）全部一次通过 **`L1_PASS + L2_PASS`**（HTTP `206`、持续播放 `5.04–5.08s`、`rVFC` 推进 `+151` 至 `+278` 帧、中段 `seek` 精准落点且 `postSeekRvfcDelta` `+1` 至 `+4` 帧）。
-   - **本轮真实卡点（待 Browser Lead 定夺沉淀与修复）**：跑到第 8 项时服务端仍持续收到客户端 `/api/batch-probe/state` 轮询，但第 8 项（`b1[7]`）与后续 `b2[0]`、`b2[1]` 均以 `60s` `PROBE_TIMEOUT`（`l1: null, l2: null`）结束，说明客户端在该样本上发生未上报中断/状态卡死，且批次推进时服务端超时保护与单样本 `claim` 绑定仍需核查。
-   - **经验总结（供 Browser Lead / Review Agent 定夺如何沉淀到 `AGENTS.md` / Skill / KB）**：
-     1. *成功经验*：`WAITING_FOR_CLIENT` 门控 + `claim` 后计时 + 失败分类器（瞬间区分 `TRANSPORT_ERROR / HTTP_401` 与解码失败）+ `/pair?code=...&next=...` 完整鉴权自动跳转 + L1/L2 客观双层测量（HTTP 206 + `rVFC` + 持续播放 + 中段 seek）。
-     2. *失败教训*：① 未对目标端口执行非 loopback 鉴权烟测，导致连续两轮把 `HTTP_401` 误判为全量失败；② 手机重复刷新旧 `/compat-preflight` 标签页而未走 `/pair` 拿 Cookie（需在前端遇到 `401` 时显式提示并引导至 `/pair`）；③ 服务端启动即自动 `session.start()` 导致扫码前样本提前超时；④ 服务端默认 `15s` 超时小于客户端 `L1+L2+seek` 总预算（已上调 `60s`）；⑤ 单次样本 `probeSampleVideo` / 上报异常必须带兜底 `finally` 复位 `probing = false`，防止整批静默卡死。
+   - **最新真机实测进展（`18445` 隔离探测，`iOS 18.7` Safari）**：**7/7** 项历史证据不足的 `10-bit Main 10` **`hvc1`** 文件（含 **`8192×4096` 8K**、`4320×2160`、`3840×1920`、`3024×1512`、`2880×1440`）全部通过 **`L1_PASS + L2_PASS`**（HTTP `206`、持续播放 `5.04–5.08s`、`rVFC` 推进 `+151` 至 `+278` 帧、中段 `seek` 精准落点且 `postSeekRvfcDelta` `+1` 至 `+4` 帧）。**此结果为 `hvc1` 证据，不自动扩大 `hev1` 写入规则或认证范围。**
+   - **已修复中途卡住与双重计时根因（回归测试全过）**：
+     - `batch-probe-runner.mjs` 新增 `disableRunnerTimeout: true`，消除与 `multi-batch-probe-session.mjs` `armSampleTimer` 的 60s 双重计时（未 `claim` 样本不再消耗检测时间）；
+     - `multi-batch-probe-session.mjs` 分离 `reportedIdSet` / `completedIdSet`，支持同步/异步幂等重复上报，断线自动暂停时清除 timer 与 `claimedAt`；
+     - `batch-probe-client.js` 改为确认 `/claim` HTTP+`ok` 后才探测、确认 `/report` HTTP+`ok` 后才加入 `reportedIds`（丢包保留重试、不永久跳过、修复 `return;` 断轮询缺陷），全程 `try/finally` 释放 `probing`，并加外层超时与 `HTTP 401` 配对提示；
+     - `test-batch-probe-wait-client.mjs` **5/5 PASS**（覆盖 claim 失败、report 丢失重试与幂等重复、第 8 项异常恢复、两批交界、未领取不超时、断线重连、解码失败续测）。
+   - **当前待测**：保留前 7 项有效证据，已仅重启 `18082/18445` 隔离服务重新安排剩余 **9 项**（`8 + 1` 两批，`WAITING_FOR_CLIENT`）。其他服务（`8080/8443`、`18080/18443`、`18081/18444`）与原片全程未动。
 2. **并行补齐实际接入**。增量入库和内容身份模块已做隔离测试，受控服务尚未默认接入。验证真实 Controller 选目录、下载完成、下次刷新、重启、改名移动后历史与偏好连续性。未变文件复用缓存。重封装仍判新资产，先定显式关联和回滚，重编码与剪辑不自动继承。续播位置待验证。
 3. **主目录归位与恢复**。维护窗口另行授权。先核对启动依赖、证书、备份与恢复；停写后做一致性备份。优先在临时树干净且已保存时 detach 释放分支，保留回滚树至主目录复验成功。先提报 3–5 部匹配样本、跨盘备份空间及还原证据。真实替换、清理副本、删除工作树和合并各自按授权进行。不得整批放行。
 4. **设计由 Browser Lead 牵头**。复用 [访谈决策与设计记录](docs/design/iphone-playlist-and-auto-classification.md)，先对照下表；确认后将决定、验收条件与证据回填对应 Issue。原型、权重、图片来源未定。生产 Stash 接入仍待证据。

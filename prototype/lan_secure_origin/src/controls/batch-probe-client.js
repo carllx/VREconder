@@ -494,90 +494,80 @@ export async function probeSampleVideo(videoEl, sample, options = {}) {
   });
 }
 
+function makeClientExceptionResult(sid, sample, probeErr) {
+  return buildPayload({
+    sampleId: sid, fingerprintId: sample.fingerprintId || null, verdict: 'FAIL', l1Verdict: 'UNKNOWN', l2Verdict: 'L2_SKIPPED',
+    failureCategory: 'UNKNOWN', errorCode: 'CLIENT_PROBE_EXCEPTION', rangeStatus: 0, rangeOk: false, metadataLoaded: false,
+    readyState: 0, videoWidth: 0, videoHeight: 0, rvfcFrameCount: 0, currentTimeSec: 0, durationSec: 0,
+    sustainedPlaySec: null, sustainedRvfcDelta: null, seekRecovered: null, seekTargetSec: null, seekLandedSec: null,
+    postSeekRvfcDelta: null, mediaErrorCode: null, deviceEnv: collectDeviceEnv(), reason: probeErr?.message || 'Client probe exception'
+  });
+}
+
 export function startBatchProbeClient({
-  videoEl,
-  onStateChange,
-  onSampleResult,
-  onTrace,
-  pollIntervalMs = 1200,
-  verifyL2 = true,
-  sustainedTargetSec = DEFAULT_SUSTAINED_TARGET_SEC
+  videoEl, onStateChange, onSampleResult, onTrace, onAuthRequired,
+  pollIntervalMs = 1200, verifyL2 = true, sustainedTargetSec = DEFAULT_SUSTAINED_TARGET_SEC,
+  fetchImpl = (...args) => fetch(...args), probeImpl = probeSampleVideo
 } = {}) {
-  let stopped = false;
-  let probing = false;
-  const reportedIds = new Set();
-
-  const trace = (msg, type = 'info') => {
-    if (typeof onTrace === 'function') onTrace(msg, type);
-  };
-
+  let stopped = false, probing = false;
+  const reportedIds = new Set(), pendingReports = new Map();
+  const trace = (msg, type = 'info') => { if (typeof onTrace === 'function') onTrace(msg, type); };
+  async function runBoundedProbe(sample, state) {
+    const outerMs = Math.max(20000, Number(sample.timeoutMs || 60000) + 5000);
+    let timer = null;
+    try {
+      return await Promise.race([
+        probeImpl(videoEl, sample, { verifyL2, sustainedTargetSec, onProgress: (p) => { if (typeof onStateChange === 'function') onStateChange(state, p); } }),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`Client probe outer timeout after ${outerMs}ms`)), outerMs); })
+      ]);
+    } finally { if (timer) clearTimeout(timer); }
+  }
   async function tick() {
     if (stopped || probing) return;
+    let nextDelay = pollIntervalMs;
     try {
-      const res = await fetch('/api/batch-probe/state?hb=1', { cache: 'no-store' });
+      const res = await fetchImpl('/api/batch-probe/state?hb=1', { cache: 'no-store' });
+      if (!res.ok) throw new Error(`State poll HTTP ${res.status}`);
       const state = await res.json();
       if (typeof onStateChange === 'function') onStateChange(state);
-
-      if (state.status === 'COMPLETED') {
-        trace('Batch probe COMPLETED.', 'ok');
-        stopped = true;
-        return;
-      }
-
+      if (state.status === 'COMPLETED') { trace('Batch probe COMPLETED.', 'ok'); stopped = true; return; }
       if (state.status === 'RUNNING' && state.currentSample) {
-        const sample = state.currentSample;
-        const sid = sample.sampleId || sample.id;
-        if (reportedIds.has(sid)) {
-          if (!stopped) setTimeout(tick, pollIntervalMs);
-          return;
-        }
-
+        const sample = state.currentSample, sid = sample.sampleId || sample.id;
+        if (reportedIds.has(sid)) { if (!stopped) setTimeout(tick, pollIntervalMs); return; }
         probing = true;
         try {
-          await fetch('/api/batch-probe/claim', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sampleId: sid })
-          });
-        } catch {}
-        trace(`Probing ${sid} (L1${verifyL2 ? '+L2' : ''})...`, 'info');
-        const result = await probeSampleVideo(videoEl, sample, {
-          verifyL2,
-          sustainedTargetSec,
-          onProgress: (p) => {
-            if (typeof onStateChange === 'function') onStateChange(state, p);
+          let result = pendingReports.get(sid);
+          if (!result) {
+            const claimRes = await fetchImpl('/api/batch-probe/claim', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sampleId: sid }) });
+            const claimJson = await claimRes.json().catch(() => ({}));
+            if (!claimRes.ok || claimJson?.ok !== true) {
+              trace(`Claim failed for ${sid} (HTTP ${claimRes.status}): ${claimJson?.error || 'not confirmed'}`, 'warn');
+            } else {
+              trace(`Probing ${sid} (L1${verifyL2 ? '+L2' : ''})...`, 'info');
+              try { result = await runBoundedProbe(sample, state); }
+              catch (probeErr) { safeResetVideo(videoEl); result = makeClientExceptionResult(sid, sample, probeErr); }
+              if (result.rangeStatus === 401 && typeof onAuthRequired === 'function') onAuthRequired(result);
+              pendingReports.set(sid, result);
+            }
           }
-        });
-        reportedIds.add(sid);
-
-        const repRes = await fetch('/api/batch-probe/report', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(result)
-        });
-        const repJson = await repRes.json();
-        trace(
-          `${sid} => ${repJson.verdict || result.verdict} [L1=${result.l1Verdict}, L2=${result.l2Verdict}] (${result.videoWidth}x${result.videoHeight}, rVFC=${result.rvfcFrameCount}, sust=${result.sustainedPlaySec ?? '-'}s, seek=${result.seekRecovered ?? '-'})`,
-          repJson.passed ? 'ok' : 'err'
-        );
-        if (typeof onSampleResult === 'function') onSampleResult(sample, result, repJson);
-        probing = false;
-        if (!stopped) setTimeout(tick, 150);
-        return;
+          if (result) {
+            const repRes = await fetchImpl('/api/batch-probe/report', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(result) });
+            const repJson = await repRes.json().catch(() => ({}));
+            if (!repRes.ok || repJson?.ok !== true) {
+              trace(`Report failed for ${sid} (HTTP ${repRes.status}), will retry`, 'warn');
+            } else {
+              pendingReports.delete(sid); reportedIds.add(sid);
+              trace(`${sid} => ${repJson.verdict || result.verdict} [L1=${result.l1Verdict}, L2=${result.l2Verdict}] (${result.videoWidth}x${result.videoHeight}, rVFC=${result.rvfcFrameCount}, sust=${result.sustainedPlaySec ?? '-'}s, seek=${result.seekRecovered ?? '-'})`, repJson.passed ? 'ok' : 'err');
+              if (typeof onSampleResult === 'function') onSampleResult(sample, result, repJson);
+              nextDelay = 150;
+            }
+          }
+        } finally { probing = false; }
       }
-    } catch (err) {
-      probing = false;
-      trace(`Poll/report error: ${err.message}`, 'warn');
-    }
-    if (!stopped) setTimeout(tick, pollIntervalMs);
+    } catch (err) { trace(`Poll/report error: ${err.message}`, 'warn'); }
+    if (!stopped) setTimeout(tick, nextDelay);
   }
-
   trace('Batch Probe Client started. Polling /api/batch-probe/state...', 'info');
   void tick();
-
-  return {
-    stop() {
-      stopped = true;
-    }
-  };
+  return { stop() { stopped = true; }, isProbing: () => probing, hasReported: (id) => reportedIds.has(id) };
 }

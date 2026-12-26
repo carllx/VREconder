@@ -69,8 +69,16 @@ All media-producing paths MUST target a single rule source (`compatibility-certi
   - `test-intake-preflight.mjs` (71/71)
   - `test-normalization-preflight.mjs` (71/71)
   - `test-normalization-safety-round5.mjs` (39/39) & `round6.mjs` (90/90)
-  - `test-preflight-registry-bridge.mjs` & `test-batch-probe-manifest.mjs` (7/7)
+  - `test-preflight-registry-bridge.mjs` & `test-batch-probe-manifest.mjs` (14/14)
+  - `test-batch-probe-wait-client.mjs` (5/5; `WAITING_FOR_CLIENT`, no double-timer, claim/report retry, item #8 exception recovery, disconnect/reconnect)
   - `test-issue22-rule-consistency.mjs` (7/7; Issue #22 rule-source & output-gate contract)
   - `test-repair-faststart.mjs` (5/5; faststart `-movflags +faststart` & fail-closed rule bounds)
-  - `test-normalization-backup-retention.mjs` (52/52; `keepBackup` crash recovery & cross-drive `backupDir` prechecks)
-  - `tests/test_media_gate.py` (13/13; safe `remove_on_failure` guards against deleting source/pre-existing files)
+  - `test-normalization-backup-retention.mjs` (73/73; `keepBackup` crash recovery & cross-drive `backupDir` prechecks)
+  - `tests/test_media_gate.py` (20/20; safe temp-publish & `remove_on_failure` guards)
+
+## 6. Batch-Probe Operations Lessons (`hvc1` vs `hev1` & Remote Reliability)
+
+- **Always distinguish `hvc1` vs `hev1`**: Verified `10-bit Main 10` **`hvc1`** files passed real iPhone `iOS 18.7` Safari `L1_PASS + L2_PASS` (`7/7`, including `8192×4096` 8K, `sustainedPlaySec 5.04–5.08s`, midpoint `seekRecovered: true`, `+1..+4` post-seek `rVFC` frames). This does **NOT** automatically authorize bulk `hev1 -> hvc1` rewriting or expand `repair-rules.mjs`.
+- **Single timer owner (no double-timer)**: `batch-probe-runner.mjs` MUST run with `disableRunnerTimeout: true` when `multi-batch-probe-session.mjs` manages `startTimeoutOnClaim: true` (otherwise `buildBatchProbeManifest` clamps `timeoutMs` to `60s` and times out unclaimed tasks).
+- **Client resilience invariants**: Check `/claim` HTTP + `{ ok: true }` before probing; add to `reportedIds` ONLY after `/report` confirms HTTP 2xx + `{ ok: true }` (keep pending payload for idempotent retry); wrap probe/claim/report in `try/finally { probing = false; }`; surface `HTTP 401` explicitly so users open `/pair` instead of misreading auth blocks as decode failures.
+- **Non-loopback smoke test**: Always test paired cookie auth (not just `127.0.0.1` loopback, which bypasses LAN auth). Never classify pre-client or `HTTP 401` timeouts as bad media.

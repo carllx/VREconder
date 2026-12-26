@@ -497,6 +497,9 @@ export function handlePreflightRoutes(req, res, pathname, __dirname, allowedRoot
         const outcome = buildReportOutcome(p, req, finalVerdict, metaOk, rangeOk, vw, vh, rvfc, curT);
         const sub = activeBatchSession.submitReport(sampleId, outcome);
         if (!sub.ok) return sendJson(res, 409, { ok: false, error: sub.error });
+        if (sub.duplicate) {
+          return sendJson(res, 200, { ok: true, duplicate: true, verdict: finalVerdict, passed: passOk, sampleId, ...activeBatchSession.getState() });
+        }
         const info = sub.sampleInfo || {};
         const resolved = info.filePath || (info.relPath && typeof resolveMediaPath === 'function' ? resolveMediaPath(info.relPath) : null);
         const fpId = info.fingerprintId || outcome.fingerprintId || (resolved ? getMediaFingerprint(resolved)?.fingerprintId : null);

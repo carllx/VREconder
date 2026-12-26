@@ -442,6 +442,10 @@
       startBatchProbeClient({
         videoEl: video,
         onTrace: addTrace,
+        onAuthRequired: () => {
+          bannerText.textContent = '⚠ 未配对授权 (HTTP 401)，请先打开 /pair 完成配对';
+          statusBanner.className = 'status-banner status-running';
+        },
         onStateChange: (state, progress) => {
           const total = state.totalSamples || 0;
           const done = state.completedSamples || 0;

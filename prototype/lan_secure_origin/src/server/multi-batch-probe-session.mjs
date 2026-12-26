@@ -29,12 +29,15 @@ export function createMultiBatchProbeSession(createBatchProbeRunner, {
     const fp = raw.fingerprintId || (filePath && typeof getFingerprint === 'function' ? getFingerprint(filePath)?.fingerprintId : null);
     const id = String(raw.sampleId || raw.id || relPath || fp || `b${bi + 1}_s${si + 1}`).trim();
     const streamUrl = String(raw.streamUrl || raw.url || (relPath ? `/video?path=${encodeURIComponent(relPath)}` : `/video?id=${encodeURIComponent(id)}`)).trim();
-    metaById.set(id, { relPath, filePath, fingerprintId: fp || null, category: raw.category });
-    return { ...raw, id, streamUrl, timeoutMs: raw.timeoutMs || defaultTimeoutMs };
+    const origTimeoutMs = Number.isFinite(Number(raw.timeoutMs)) && Number(raw.timeoutMs) > 0 ? Number(raw.timeoutMs) : defaultTimeoutMs;
+    metaById.set(id, { relPath, filePath, fingerprintId: fp || null, category: raw.category, origTimeoutMs });
+    return { ...raw, id, streamUrl, timeoutMs: origTimeoutMs };
   }));
 
   const totalSamples = validBatches.reduce((sum, b) => sum + b.length, 0);
   const completedResults = [];
+  const completedIdSet = new Set();
+  const reportedIdSet = new Set();
   let currentBatchIndex = 0;
   let status = totalSamples === 0 ? 'COMPLETED' : (waitForClientStart ? 'WAITING_FOR_CLIENT' : 'IDLE');
   let activeRunner = null;
@@ -54,6 +57,7 @@ export function createMultiBatchProbeSession(createBatchProbeRunner, {
       if (status !== 'RUNNING' || !lastHeartbeatAt) return;
       if (Date.now() - lastHeartbeatAt >= clientDisconnectTimeoutMs) {
         if (pendingSample?.timer) { clearTimeout(pendingSample.timer); pendingSample.timer = null; }
+        if (pendingSample) pendingSample.claimedAt = null;
         status = 'PAUSED';
         if (activeRunner) activeRunner.pause();
       }
@@ -78,9 +82,10 @@ export function createMultiBatchProbeSession(createBatchProbeRunner, {
 
   const makeRemoteProbe = (entry, { signal }) => new Promise((resolve, reject) => {
     const meta = metaById.get(entry.id) || {};
+    const realTimeoutMs = meta.origTimeoutMs || entry.timeoutMs || defaultTimeoutMs;
     const ps = {
       sampleId: entry.id,
-      timeoutMs: entry.timeoutMs,
+      timeoutMs: realTimeoutMs,
       claimedAt: null,
       timer: null,
       settled: false,
@@ -93,7 +98,7 @@ export function createMultiBatchProbeSession(createBatchProbeRunner, {
         category: meta.category || entry.category,
         fingerprintId: meta.fingerprintId,
         filePath: meta.filePath,
-        timeoutMs: entry.timeoutMs
+        timeoutMs: realTimeoutMs
       },
       resolve: (res) => { if (ps.settled) return; ps.settled = true; if (ps.timer) clearTimeout(ps.timer); signal.removeEventListener('abort', onAbort); resolve(res); },
       reject: (err) => { if (ps.settled) return; ps.settled = true; if (ps.timer) clearTimeout(ps.timer); signal.removeEventListener('abort', onAbort); reject(err); }
@@ -114,23 +119,27 @@ export function createMultiBatchProbeSession(createBatchProbeRunner, {
     status = 'RUNNING';
     touchHeartbeat();
     startWatchdog();
-    const runnerTimeout = startTimeoutOnClaim ? 86400000 * 7 : defaultTimeoutMs;
     for (let idx = 0; idx < validBatches.length; idx += 1) {
       currentBatchIndex = idx;
       const mId = `${manifestIdPrefix}_b${idx + 1}`;
       const persistPath = registryBaseDir ? path.join(registryBaseDir, `${mId}_checkpoint.json`) : null;
-      const batchItems = startTimeoutOnClaim ? validBatches[idx].map((it) => ({ ...it, timeoutMs: runnerTimeout })) : validBatches[idx];
       activeRunner = createBatchProbeRunner({
-        items: batchItems,
+        items: validBatches[idx],
         maxSamples: 8,
         manifestId: mId,
-        defaultTimeoutMs: runnerTimeout,
+        defaultTimeoutMs,
         persistPath,
         resumeFromCheckpoint,
+        disableRunnerTimeout: startTimeoutOnClaim,
         probeSample: typeof probeSample === 'function' ? probeSample : makeRemoteProbe
       });
       const done = await activeRunner.start();
-      completedResults.push(...done.results);
+      for (const r of done.results) {
+        if (!completedIdSet.has(r.id)) {
+          completedIdSet.add(r.id);
+          completedResults.push(r);
+        }
+      }
       activeRunner = null;
     }
     clearWatchdog();
@@ -180,13 +189,22 @@ export function createMultiBatchProbeSession(createBatchProbeRunner, {
     },
     submitReport(sampleId, outcome) {
       touchHeartbeat();
+      if (completedIdSet.has(sampleId) || reportedIdSet.has(sampleId)) {
+        return { ok: true, duplicate: true, sampleInfo: { sampleId, id: sampleId } };
+      }
+      const liveResults = activeRunner ? activeRunner.getState().results : [];
+      if (liveResults.some((r) => r.id === sampleId)) {
+        reportedIdSet.add(sampleId);
+        return { ok: true, duplicate: true, sampleInfo: { sampleId, id: sampleId } };
+      }
       if (!pendingSample || pendingSample.sampleId !== sampleId) {
         return { ok: false, error: `No active sample matching "${sampleId}"` };
       }
       const target = pendingSample;
       pendingSample = null;
+      reportedIdSet.add(sampleId);
       target.resolve(outcome);
-      return { ok: true, sampleInfo: target.sampleInfo };
+      return { ok: true, duplicate: false, sampleInfo: target.sampleInfo };
     },
     getState() {
       const live = activeRunner ? activeRunner.getState().results : [];
