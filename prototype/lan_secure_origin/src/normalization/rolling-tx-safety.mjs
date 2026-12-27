@@ -16,6 +16,38 @@ export function writeAtomicJson(targetPath, obj) {
   fs.renameSync(tmp, targetPath);
 }
 
+export function sha256FileSync(filePath) {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  const buf = Buffer.allocUnsafe(1024 * 1024);
+  try {
+    let n;
+    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(n === buf.length ? buf : buf.subarray(0, n));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
+}
+
+export function verifyOldOnGIdentity(oldOnG, { expectedBackupSha256, expectedOldFp, fingerprintFn = getMediaFingerprint } = {}) {
+  if (!oldOnG || !fs.existsSync(oldOnG)) return { ok: false, actual: 'MISSING' };
+  if (expectedOldFp) {
+    const actualFp = fingerprintFn(oldOnG)?.fingerprintId || null;
+    if (actualFp === expectedOldFp) return { ok: true, actual: actualFp };
+  }
+  if (expectedBackupSha256) {
+    try {
+      const actualSha = sha256FileSync(oldOnG);
+      return { ok: actualSha === expectedBackupSha256, actual: actualSha };
+    } catch {
+      return { ok: false, actual: 'SHA256_READ_ERROR' };
+    }
+  }
+  return { ok: false, actual: 'NO_EXPECTED_IDENTITY' };
+}
+
 export function sha256File(filePath) {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256');
@@ -165,7 +197,9 @@ export function recoverPendingRollingTransaction({
     ? findMatchingRegistryEntry(registryPath, { replacesFingerprintId: origFp, fingerprintId: newFp, backupSha256 })
     : null;
   const origActualFp = hasOrig ? getMediaFingerprint(origPath)?.fingerprintId : null;
-  const oldActualFp = hasOld ? getMediaFingerprint(oldOnG)?.fingerprintId : null;
+  const oldCheck = hasOld
+    ? verifyOldOnGIdentity(oldOnG, { expectedBackupSha256: backupSha256, expectedOldFp: tx.oldOnGFp || origFp })
+    : { ok: false, actual: 'MISSING' };
 
   if (existingReg) {
     if (!hasOrig || !origActualFp || origActualFp !== newFp) {
@@ -179,23 +213,33 @@ export function recoverPendingRollingTransaction({
       entry.recoveredAt = new Date().toISOString();
       writeJsonFn(manifestPath, manifest);
     }
+    let cleanupWarning = null;
     if (hasOld) {
-      try { unlinkFn(oldOnG); } catch {}
+      if (!oldCheck.ok) {
+        cleanupWarning = `OLD_FILE_IDENTITY_MISMATCH:expected=${origFp}:actual=${oldCheck.actual}`;
+      } else {
+        try {
+          unlinkFn(oldOnG);
+        } catch (err) {
+          cleanupWarning = err.message;
+        }
+      }
     }
-    tx.phase = 'CLEANED_UP';
+    tx.phase = cleanupWarning ? 'SWAPPED_OK' : 'CLEANED_UP';
+    if (cleanupWarning) tx.cleanupError = cleanupWarning;
     tx.recoveredAt = new Date().toISOString();
     writeJsonFn(txJournalPath, tx);
-    return { recovered: true, action: 'COMPLETED_COMMIT_FROM_REGISTRY', origFp, newFp };
+    return { recovered: true, action: 'COMPLETED_COMMIT_FROM_REGISTRY', origFp, newFp, cleanupWarning };
   }
 
   // Case 2: Pre-commit crash — oldOnG exists -> verify identity of BOTH oldOnG and origPath before rollback
   if (hasOld) {
-    if (!oldActualFp || oldActualFp !== origFp) {
-      throw new Error(`RECOVERY_OLD_FILE_IDENTITY_MISMATCH:expected=${origFp}:actual=${oldActualFp || 'UNREADABLE'}`);
+    if (!oldCheck.ok) {
+      throw new Error(`RECOVERY_OLD_FILE_IDENTITY_MISMATCH:expected=${origFp}:actual=${oldCheck.actual}`);
     }
     if (hasOrig) {
-      if (!origActualFp || (newFp && origActualFp !== newFp)) {
-        throw new Error(`RECOVERY_ORIG_PATH_IDENTITY_UNKNOWN:expected=${newFp || 'UNKNOWN'}:actual=${origActualFp || 'UNREADABLE'}`);
+      if (!newFp || !origActualFp || origActualFp !== newFp) {
+        throw new Error(`RECOVERY_ORIG_PATH_IDENTITY_UNKNOWN:expected=${newFp || 'MISSING_NEW_FP'}:actual=${origActualFp || 'UNREADABLE'}`);
       }
       if (tmpOut && !hasTmp) fs.renameSync(origPath, tmpOut);
       else unlinkFn(origPath);

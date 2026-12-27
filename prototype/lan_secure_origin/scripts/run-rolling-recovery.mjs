@@ -12,7 +12,8 @@ import {
   findMatchingRegistryEntry,
   assertSufficientDiskSpace,
   copyBackupNoOverwrite,
-  recoverPendingRollingTransaction
+  recoverPendingRollingTransaction,
+  verifyOldOnGIdentity
 } from '../src/normalization/rolling-tx-safety.mjs';
 
 const PRIORITY_FP = '5127977c776f2558';
@@ -74,7 +75,8 @@ export function commitVerifiedSwapWithAppendOnlyRegistry({
     setTxPhase('READY_TO_SWAP');
     fs.renameSync(origPath, oldOnG);
     movedOrig = true;
-    setTxPhase('ORIG_MOVED');
+    const oldOnGFp = fingerprintFn(oldOnG)?.fingerprintId || null;
+    setTxPhase('ORIG_MOVED', { oldOnGFp });
 
     fs.renameSync(tmpOut, origPath);
     movedNew = true;
@@ -107,27 +109,40 @@ export function commitVerifiedSwapWithAppendOnlyRegistry({
   } catch (err) {
     // Only roll back if registry was NOT yet appended and commit did NOT finish!
     if (!committed && !registryAppended) {
-      if (movedNew && movedOrig && fs.existsSync(oldOnG)) {
-        if (fs.existsSync(origPath)) unlinkFn(origPath);
+      const oldCheck = fs.existsSync(oldOnG)
+        ? verifyOldOnGIdentity(oldOnG, { expectedBackupSha256: entry.backupSha256, expectedOldFp: tx.oldOnGFp, fingerprintFn })
+        : { ok: false, actual: 'MISSING' };
+      const origActualFp = fs.existsSync(origPath) ? fingerprintFn(origPath)?.fingerprintId : null;
+      const origOk = !fs.existsSync(origPath) || Boolean(tx.newFp && origActualFp === tx.newFp);
+      if (movedOrig && fs.existsSync(oldOnG) && oldCheck.ok && origOk) {
+        if (movedNew && fs.existsSync(origPath)) unlinkFn(origPath);
         fs.renameSync(oldOnG, origPath);
-      } else if (movedOrig && !movedNew && fs.existsSync(oldOnG) && !fs.existsSync(origPath)) {
-        fs.renameSync(oldOnG, origPath);
+        entry.status = 'ROLLED_BACK';
+        entry.error = err.message;
+        try { writeManifestFn(manifestPath, manifest); } catch {}
+        try { setTxPhase('ROLLED_BACK', { error: err.message }); } catch {}
+      } else if (movedOrig) {
+        // Identity unknown or mismatch -> preserve entire scene for inspection!
+        entry.status = 'ROLLBACK_IDENTITY_UNKNOWN';
+        entry.error = err.message;
+        try { writeManifestFn(manifestPath, manifest); } catch {}
       }
-      entry.status = 'ROLLED_BACK';
-      entry.error = err.message;
-      try { writeManifestFn(manifestPath, manifest); } catch {}
-      try { setTxPhase('ROLLED_BACK', { error: err.message }); } catch {}
     }
     throw err;
   }
 
   let cleanupWarning = null;
   if (fs.existsSync(oldOnG)) {
-    try {
-      unlinkFn(oldOnG);
-      setTxPhase('CLEANED_UP');
-    } catch (err) {
-      cleanupWarning = err.message;
+    const oldCheck = verifyOldOnGIdentity(oldOnG, { expectedBackupSha256: entry.backupSha256, expectedOldFp: tx.oldOnGFp, fingerprintFn });
+    if (!oldCheck.ok) {
+      cleanupWarning = `OLD_FILE_IDENTITY_MISMATCH:expected=${entry.origFp}:actual=${oldCheck.actual}`;
+    } else {
+      try {
+        unlinkFn(oldOnG);
+        setTxPhase('CLEANED_UP');
+      } catch (err) {
+        cleanupWarning = err.message;
+      }
     }
   } else {
     setTxPhase('CLEANED_UP');

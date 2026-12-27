@@ -46,13 +46,14 @@ console.log('  [PASS] 1. Backup never overwrites; matching SHA-256 reuses; misma
 
 // 2. Normal transactional swap + idempotent re-run (no duplicate registry entries)
 fs.writeFileSync(tmpOut, newBytes);
+const realOrigFp2 = getMediaFingerprint(origPath).fingerprintId;
 const m = { entries: [] };
-const e1 = { origFp: 'orig1', backupSha256: b1.sha256, status: 'READY_TO_SWAP' };
+const e1 = { origFp: realOrigFp2, backupSha256: b1.sha256, status: 'READY_TO_SWAP' };
 m.entries.push(e1);
 const r1 = commitVerifiedSwapWithAppendOnlyRegistry({
   origPath, tmpOut, expectedOutBytes: newBytes.length,
   registryPath: regPath, manifestPath, txJournalPath: txPath, manifest: m, entry: e1,
-  registryRecord: { replacesFingerprintId: 'orig1', backupSha256: b1.sha256 }
+  registryRecord: { replacesFingerprintId: realOrigFp2, backupSha256: b1.sha256 }
 });
 assert.equal(r1.committed, true);
 assert.equal(fs.readFileSync(origPath).equals(newBytes), true);
@@ -155,6 +156,64 @@ assert.throws(
 );
 assert.equal(JSON.parse(fs.readFileSync(tx10Path, 'utf8')).phase, 'READY_TO_SWAP');
 console.log('  [PASS] 10. Case 3 pre-swap identity mismatch preserves journal & scene');
+
+// 11. Case 2 with missing newFp + existing origPath -> MUST abort & NEVER delete origPath!
+const tx11Path = path.join(tmp, 'tx11.json');
+const old11 = path.join(tmp, 'c11.mp4.vreconder_roll_old');
+const orig11 = path.join(tmp, 'c11.mp4');
+fs.writeFileSync(old11, origBytes);
+fs.writeFileSync(orig11, newBytes);
+const fpOld11 = getMediaFingerprint(old11).fingerprintId;
+fs.writeFileSync(tx11Path, JSON.stringify({
+  phase: 'ORIG_MOVED', origFp: fpOld11, origPath: orig11, oldOnG: old11,
+  tmpOut, backupSha256: b1.sha256, newFp: null
+}));
+assert.throws(
+  () => recoverPendingRollingTransaction({ txJournalPath: tx11Path, manifestPath: m3Path, registryPath: reg3 }),
+  /RECOVERY_ORIG_PATH_IDENTITY_UNKNOWN/
+);
+assert.equal(fs.existsSync(orig11), true, 'Unknown origPath must NEVER be deleted when newFp is missing');
+assert.equal(fs.existsSync(old11), true);
+console.log('  [PASS] 11. Case 2 missing newFp preserves origPath & oldOnG');
+
+// 12. Case 1 oldOnG unlink failure MUST NOT mark CLEANED_UP (keeps SWAPPED_OK + cleanupWarning)
+const tx12Path = path.join(tmp, 'tx12.json');
+const reg12Path = path.join(tmp, 'reg12.jsonl');
+const m12Path = path.join(tmp, 'm12.json');
+const orig12 = path.join(tmp, 'c12.mp4');
+const old12 = `${orig12}.vreconder_roll_old`;
+fs.writeFileSync(orig12, newBytes);
+fs.writeFileSync(old12, origBytes);
+const fpOld12 = getMediaFingerprint(old12).fingerprintId;
+const fpNew12 = getMediaFingerprint(orig12).fingerprintId;
+fs.writeFileSync(reg12Path, JSON.stringify({ replacesFingerprintId: fpOld12, fingerprintId: fpNew12, backupSha256: b1.sha256 }) + '\n');
+fs.writeFileSync(m12Path, JSON.stringify({ entries: [{ origFp: fpOld12, status: 'READY_TO_SWAP' }] }));
+fs.writeFileSync(tx12Path, JSON.stringify({
+  phase: 'REGISTRY_APPENDED', origFp: fpOld12, origPath: orig12, oldOnG: old12,
+  tmpOut, backupSha256: b1.sha256, newFp: fpNew12
+}));
+const rec12 = recoverPendingRollingTransaction({
+  txJournalPath: tx12Path, manifestPath: m12Path, registryPath: reg12Path,
+  unlinkFn: () => { throw new Error('INJECTED_UNLINK_FAIL'); }
+});
+assert.ok(rec12.cleanupWarning);
+assert.equal(JSON.parse(fs.readFileSync(tx12Path, 'utf8')).phase, 'SWAPPED_OK');
+assert.equal(fs.existsSync(old12), true);
+console.log('  [PASS] 12. Case 1 oldOnG unlink failure stays SWAPPED_OK (not CLEANED_UP)');
+
+// 13. Case 1 oldOnG identity mismatch MUST NOT delete oldOnG or mark CLEANED_UP
+fs.writeFileSync(old12, Buffer.from('tampered-old-bytes-mismatch'));
+fs.writeFileSync(tx12Path, JSON.stringify({
+  phase: 'REGISTRY_APPENDED', origFp: fpOld12, origPath: orig12, oldOnG: old12,
+  tmpOut, backupSha256: b1.sha256, newFp: fpNew12
+}));
+const rec13 = recoverPendingRollingTransaction({
+  txJournalPath: tx12Path, manifestPath: m12Path, registryPath: reg12Path
+});
+assert.ok(String(rec13.cleanupWarning).includes('OLD_FILE_IDENTITY_MISMATCH'));
+assert.equal(JSON.parse(fs.readFileSync(tx12Path, 'utf8')).phase, 'SWAPPED_OK');
+assert.equal(fs.existsSync(old12), true, 'Tampered/mismatched oldOnG must NOT be deleted');
+console.log('  [PASS] 13. Case 1 oldOnG identity mismatch preserves oldOnG & stays SWAPPED_OK');
 
 // 5. REAL multi-process concurrent registry writes (6 parallel Node child processes x 15 lines = 90)
 const concReg = path.join(tmp, 'concurrent_reg.jsonl');
