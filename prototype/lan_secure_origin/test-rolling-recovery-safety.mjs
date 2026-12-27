@@ -215,6 +215,54 @@ assert.equal(JSON.parse(fs.readFileSync(tx12Path, 'utf8')).phase, 'SWAPPED_OK');
 assert.equal(fs.existsSync(old12), true, 'Tampered/mismatched oldOnG must NOT be deleted');
 console.log('  [PASS] 13. Case 1 oldOnG identity mismatch preserves oldOnG & stays SWAPPED_OK');
 
+// 14. Two consecutive items: #1 post-commit cleanup fails -> stops BEFORE #2 starts; restart finishes #1!
+const tx14 = path.join(tmp, 'tx14.json');
+const reg14 = path.join(tmp, 'reg14.jsonl');
+const m14Path = path.join(tmp, 'm14.json');
+const orig14a = path.join(tmp, 'item14a.mp4');
+const tmp14a = path.join(tmp, 'item14a.partial.mp4');
+const orig14b = path.join(tmp, 'item14b.mp4');
+const tmp14b = path.join(tmp, 'item14b.partial.mp4');
+fs.writeFileSync(orig14a, origBytes);
+fs.writeFileSync(tmp14a, newBytes);
+fs.writeFileSync(orig14b, origBytes);
+fs.writeFileSync(tmp14b, newBytes);
+const fp14a = getMediaFingerprint(orig14a).fingerprintId;
+const m14 = { entries: [{ origFp: fp14a, backupSha256: b1.sha256, status: 'READY_TO_SWAP' }] };
+fs.writeFileSync(m14Path, JSON.stringify(m14, null, 2));
+
+let item2Started = false;
+const runTwoItemSim = (itemsToRun, failUnlinkOnce) => {
+  for (let i = 0; i < itemsToRun.length; i++) {
+    if (i === 1) item2Started = true;
+    const it = itemsToRun[i];
+    const swapRes = commitVerifiedSwapWithAppendOnlyRegistry({
+      origPath: it.orig, tmpOut: it.tmp, expectedOutBytes: newBytes.length,
+      registryPath: reg14, manifestPath: m14Path, txJournalPath: tx14, manifest: m14, entry: m14.entries[i],
+      registryRecord: { replacesFingerprintId: it.fp, backupSha256: b1.sha256 },
+      unlinkFn: failUnlinkOnce && i === 0 ? () => { throw new Error('INJECTED_CLEANUP_FAIL_ITEM1'); } : fs.unlinkSync
+    });
+    if (swapRes.cleanupWarning) {
+      throw new Error(`POST_COMMIT_CLEANUP_PENDING_STOP:${it.fp}:${swapRes.cleanupWarning}`);
+    }
+  }
+};
+assert.throws(
+  () => runTwoItemSim([{ orig: orig14a, tmp: tmp14a, fp: fp14a }, { orig: orig14b, tmp: tmp14b, fp: 'fp14b' }], true),
+  /POST_COMMIT_CLEANUP_PENDING_STOP/
+);
+assert.equal(item2Started, false, 'Item #2 MUST NOT start after #1 cleanupWarning');
+assert.equal(JSON.parse(fs.readFileSync(tx14, 'utf8')).phase, 'SWAPPED_OK');
+assert.equal(fs.existsSync(`${orig14a}.vreconder_roll_old`), true);
+assert.equal(fs.existsSync(tmp14b), true, 'Item #2 temp file must remain untouched');
+// Restart recovery cleanly finishes item #1's pending cleanup -> CLEANED_UP
+const rec14 = recoverPendingRollingTransaction({ txJournalPath: tx14, manifestPath: m14Path, registryPath: reg14 });
+assert.equal(rec14.recovered, true);
+assert.equal(rec14.cleanupWarning, null);
+assert.equal(JSON.parse(fs.readFileSync(tx14, 'utf8')).phase, 'CLEANED_UP');
+assert.equal(fs.existsSync(`${orig14a}.vreconder_roll_old`), false);
+console.log('  [PASS] 14. Two-item cleanupWarning stops before #2; restart finishes #1 -> CLEANED_UP');
+
 // 5. REAL multi-process concurrent registry writes (6 parallel Node child processes x 15 lines = 90)
 const concReg = path.join(tmp, 'concurrent_reg.jsonl');
 const workers = 6;

@@ -214,6 +214,9 @@ async function main() {
     ? { recovered: false, action: 'DRY_RUN_SKIP_RECOVERY' }
     : recoverPendingRollingTransaction({ txJournalPath, manifestPath, registryPath: prodRegPath });
   if (recov.recovered) console.log('[RECOVERED]', JSON.stringify(recov));
+  if (recov.cleanupWarning) {
+    throw new Error(`RECOVERY_CLEANUP_PENDING_STOP:${recov.cleanupWarning}`);
+  }
 
   const factsRaw = JSON.parse(fs.readFileSync(path.join(dataDir, 'media_health_facts_cache.json'), 'utf8'));
   const entries = factsRaw.entries || factsRaw;
@@ -304,7 +307,9 @@ async function main() {
     assertSufficientDiskSpace(tempDir, Math.ceil(origP.size * 1.2) + 512 * 1024 ** 2, 'tempDrive');
 
     const bak = await copyBackupNoOverwrite(origPath, bakPath);
-    if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+    if (fs.existsSync(tmpOut)) {
+      throw new Error(`EXISTING_TMP_OUT_REQUIRES_INSPECTION:${tmpOut}`);
+    }
     execFileSync('ffmpeg', [
       '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
       '-i', origPath, '-map', '0', '-c', 'copy', '-tag:v', 'hvc1', '-movflags', '+faststart', '-f', 'mp4', tmpOut
@@ -342,6 +347,9 @@ async function main() {
     okCount++;
     processedBytes += origP.size;
     console.log(`[${i + 1}/${batch.length}] OK ${origFp}->${swapRes.newFp}${bak.reused ? ' (bak-reused)' : ''}${swapRes.cleanupWarning ? ' (old-cleanup-warn)' : ''}`);
+    if (swapRes.cleanupWarning) {
+      throw new Error(`POST_COMMIT_CLEANUP_PENDING_STOP:${origFp}:${swapRes.cleanupWarning}`);
+    }
     writeAtomicJson(progressPath, {
       mode, okCount, failCount, total: batch.length,
       processedGiB: +(processedBytes / 1024 ** 3).toFixed(2),
