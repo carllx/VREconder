@@ -575,6 +575,19 @@ export function startBatchProbeClient({
     if (!stopped) setTimeout(tick, nextDelay);
   }
   trace('Batch Probe Client started. Polling /api/batch-probe/state...', 'info');
+  let wakeSentinel = null;
+  const keepAwake = async () => {
+    try {
+      if (typeof navigator !== 'undefined' && 'wakeLock' in navigator && document?.visibilityState === 'visible' && (!wakeSentinel || wakeSentinel.released)) {
+        wakeSentinel = await navigator.wakeLock.request('screen');
+        wakeSentinel.addEventListener?.('release', () => { wakeSentinel = null; });
+        trace('Screen Wake Lock active (常亮已开启).', 'ok');
+      }
+    } catch {}
+  };
+  void keepAwake();
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', () => { if (!stopped && document.visibilityState === 'visible') void keepAwake(); });
+  if (typeof window !== 'undefined') window.addEventListener('touchstart', () => { if (!stopped) void keepAwake(); }, { passive: true });
   void tick();
-  return { stop() { stopped = true; }, isProbing: () => probing, hasReported: (id) => reportedIds.has(id) };
+  return { stop() { stopped = true; try { wakeSentinel?.release?.(); } catch {} }, isProbing: () => probing, hasReported: (id) => reportedIds.has(id) };
 }
