@@ -9,16 +9,16 @@
 ### 最新已核实状态（2026-12-28，正式 8080/8443 实测对账）
 
 - **Render 619 部全库实时 `/api/playback-admission` 对账**：
-  - **`READY_DIRECT`（正式准入）**：**`560 / 619`（`90.47%`）**（较 Wave 1 后 `536` 新增 **`+24`**）。
-  - **未准入**：**`59`** 部：
+  - **`READY_DIRECT`（正式准入）**：**`561 / 619`（`90.63%`）**（Wave 1 后 `536` + Wave 2 首批 `24` + `w2_10` 复测 `+1` = **`561`**；`Hydrated 409 PASS_VIDEO records, invalidated: 0`）。
+  - **未准入**：**`58`** 部：
     - `UNSUPPORTED_UNKNOWN_FIX`：**`53`**（复杂/未测 HEVC 拓扑）
-    - `NEEDS_BUCKET_CERTIFICATION`：**`5`**（未认证规格 `hev1`）
-    - `NEEDS_DEVICE_PROBE`：**`1`**（Wave 2 第 10 项，`L1_PASS + L2_FAIL`，`sustainedPlaySec=4.179s < 5s`，`rVFC delta=207`，非解码错误）
+    - `NEEDS_BUCKET_CERTIFICATION`：**`5`**（未认证规格 `hev1` L180）
+    - `NEEDS_DEVICE_PROBE`：**`0`**
 - **Wave 2（最后 25 部 / `83.41 GiB` 10-bit）完成情况**：
   - 全部 **`25 / 25`** 无损重封装完成（`0` 失败、`0` 隔离，`tx_journal`=`CLEANED_UP`，累计 `rolling_wave_10bit_1` `258 / 258` `SWAPPED_OK`）。
-  - iPhone 一次扫码 `[8, 8, 8, 1]` 全部 **`25 / 25`** 完成上报并归档证据（临时 `18082/18445` 已停服）：**`25 / 25 L1_PASS`**、**`24 / 25 L2_PASS`**、**`1 / 25 L2_FAIL`**。
-  - 生产 `media_health_registry.jsonl` 与 `device_probe_cache.json` 先完成 SHA-256 备份，仅追加 **`24`** 条 `L2_PASS`（`706 → 730` 行），正式服务已重载：`Hydrated 408 PASS_VIDEO records (invalidated: 0)`。
-  - 实时校验：Wave 2 中 `24 / 25` 在 `/api/playback-admission` 为 `READY_DIRECT` 且 `/video` 返回 `HTTP 206`；未过审的 1 部保持 fail-closed `NEEDS_DEVICE_PROBE`。
+  - iPhone 一次扫码 `[8, 8, 8, 1]`（首轮 `24/25 L2_PASS`）+ `w2_10` 单部复测（`5.041s`、`rVFC +271`、`seekRecovered=true`、`postSeek +4`）：**`25 / 25`（`100%`）`L1_PASS + L2_PASS`**，证据均已归档，临时 `18082/18445` 已停服。
+  - 生产 `media_health_registry.jsonl` 与 `device_probe_cache.json` 先完成 SHA-256 备份，逐项追加全部 **`25`** 条 `L2_PASS`（`706 → 731` 行），正式服务已重载：`Hydrated 409 PASS_VIDEO records (invalidated: 0)`。
+  - 实时校验：Wave 2 **`25 / 25`** 在 `/api/playback-admission` 为 `READY_DIRECT` 且 `/video` 返回 `HTTP 206`。
 - **备份与安全门禁审计（已正式入库修复）**：
   - 新增正式仓库模块：`src/normalization/player-load-evidence.mjs`（独立 `player_load_evidence.jsonl`，禁止 `HTTP_206_ONLY` / `ADMISSION_CHECK` / `EXPECTED_FP_COPY` 伪造源）、`src/normalization/rolling-backup-release-runner.mjs`（零硬编码常量，严格分离 `HTTP 206` / `READY_DIRECT` / 实际播放器加载三类证据，校验 `tx_journal.json`、未提交 `DELETE_INTENT`、`ledger.journal.ndjson` 与 manifest 无损字段）、`scripts/run-rolling-backup-release.mjs`（默认 `--dry-run`）。
   - 加固 `src/normalization/rolling-backup-gate.mjs`（支持 `requireThreeFactProof` 与 `auditUncommittedDeleteIntents`）；回归测试：`test-rolling-backup-gate.mjs` **`10/10 PASS`**、`test-rolling-backup-release-runner.mjs` **`10/10 PASS`**。
@@ -31,10 +31,9 @@
 
 ### 下一步
 
-1. 对 Wave 2 唯一 `L2_FAIL` 项安排单部快速 iPhone 复测（确认是否为瞬时抖动）；通过后增量准入可达 `561 / 619`（`90.63%`）。
-2. 将滚动清理门禁脚本改为实时读取 `/api/playback-admission`、`tx_journal.json` 及真实校验回执，去除硬编码常量，确认后再释放符合条件的 Wave 2 备份（最多 `23` 份 / `77.62 GiB`）。
-3. 按失败原因与可恢复数量排序剩余 `58` 部（`53` 复杂媒体 + `5` 未认证规格），新规格先隔离同片试验。
-4. 回到 [#34](https://github.com/carllx/VREconder/issues/34) 产品体验收尾（取消点赞、收藏按有效播放次数升序、不喜欢排除自动推荐但可手动播放、默认全库均衡及跨指纹历史保护）。
+1. 隔离试跑剩余 `58` 部中的低成本组：`5` 部未认证 `hev1` L180 + `2` 部无音轨 + `2–3` 部 `bin_data` 章节代表样本（合计约 `9–10` 部，一次扫码集中验证）。
+2. 为 `player-load-evidence.mjs` 接入最小自动采集，并在后续批次 manifest 中持久化 `durationDeltaSec` / `metadataAndChaptersVerified` 后，再评估剩余 `5` 份 Wave 2 `deltaBytes >= 0` 备份的释放；`14` 份大小异常备份（Wave 1 `12` + Wave 2 `2`）继续保留。
+3. 回到 [#34](https://github.com/carllx/VREconder/issues/34) 产品体验收尾（取消点赞、收藏按有效播放次数升序、不喜欢排除自动推荐但可手动播放、默认全库均衡及跨指纹历史保护）。
 
 ### 历史节点摘要（已归档详情见下文）
 
