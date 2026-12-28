@@ -31,8 +31,10 @@
 
 ### 下一步
 
-1. 隔离试跑剩余 `58` 部中的低成本组：`5` 部未认证 `hev1` L180 + `2` 部无音轨 + `2–3` 部 `bin_data` 章节代表样本（合计约 `9–10` 部，一次扫码集中验证）。
-2. 为 `player-load-evidence.mjs` 接入最小自动采集，并在后续批次 manifest 中持久化 `durationDeltaSec` / `metadataAndChaptersVerified` 后，再评估剩余 `5` 份 Wave 2 `deltaBytes >= 0` 备份的释放；`14` 份大小异常备份（Wave 1 `12` + Wave 2 `2`）继续保留。
+1. **待 Browser Lead / 用户授权**：剩余 **`58`** 部隔离验证已 **`13 / 13`（`100%`）通过 `L1_PASS + L2_PASS + seekRecovered=true`**（`5/5` 8-bit `hev1` L180 含 `5400×2700` 与 `mp3` 音轨、`2/2` 无音轨不加静音轨、`3/3` `bin_data` 章节 A/B 双变体全过；未修改原片与 `repair-rules.mjs`）。
+   - **关键结论**：`bin_data(text)` 与章节本身**不阻断** iOS 18.7 Safari 解码；批量恢复 `51` 部章节影片**优先采用 Variant B**（`-map 0:v -map 0:a -map_chapters 0 -c copy -tag:v hvc1 -movflags +faststart`，保留原章节且无多余 `gpmd` 轨，`dB=0/+8/+8`、`dDur=0`）；Variant A（`-map 0`）会复制生成多余 `bin_data(gpmd)` 轨，不推荐。
+   - 授权后可分批无损恢复全部 `58` 部（理论可达 `619 / 619` = `100%`），逐部保留跨盘备份、SHA-256、包/时长/章节核验及一次扫码 L1/L2 验收。
+2. 保留 `rolling_wave_10bit_1` 现有 `19` 份备份（本轮零新增删除；`14` 份 `-1/-8/-872 B` 例外继续保留）。
 3. 回到 [#34](https://github.com/carllx/VREconder/issues/34) 产品体验收尾（取消点赞、收藏按有效播放次数升序、不喜欢排除自动推荐但可手动播放、默认全库均衡及跨指纹历史保护）。
 
 ### 历史节点摘要（已归档详情见下文）
