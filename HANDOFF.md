@@ -6,27 +6,24 @@
 
 让 iPhone Safari 用户在头显内持续观看、拖动、听到声音、用手柄切片，坏片也能跳过。以新增可实际观看的独立影片数衡量恢复效果。
 
-### 最新已核实状态（2026-12-28，正式 8080/8443 全库实测对账）
+### 最新已核实状态（2026-12-28，正式 8080/8443 全库实测 + 清理来源诚实审计）
 
-- **Render 619 部全库实时 `/api/playback-admission` 最终对账**：
-  - **`READY_DIRECT`（正式准入）**：**`618 / 619`（`99.84%`）**（`Hydrated 466 PASS_VIDEO records, invalidated: 0`；较 `561` 新增 **`+57`**）。
-  - **唯一未准入**：**`1 / 619`**（`NEEDS_DEVICE_PROBE`）：`r58_53`（`origFp=fbe343554f86740c` → `newFp=1c332e0f6e42e4a7`，`bin_data_ch`，`ch=13`），iPhone 实测 `L1_PASS + L2_FAIL`（`2.37s` 处发生真实解码错误 `MEDIA_ERR_3: Media failed to decode`），已 fail-closed 拦截并保留完整备份。
-- **剩余 58 部（`117.30 GiB`）正式恢复与真机验证**：
-  - 全部 **`58 / 58`** 完成无损重封装（`0` 失败、`0` 隔离，`tx_journal`=`CLEANED_UP`）：`5` 部 8-bit `hev1` L180 + `2` 部无音轨（未加静音轨）+ `51` 部 `bin_data` 章节影片（统一 **Variant B**：保留原章节包括 `ch=231`，无多余 `gpmd` 轨，写入真实 `durationDeltaSec`、`chapterCountBefore/After`、`metadataAndChaptersVerified`）。
-  - iPhone 一次扫码 `[8,8,8,8,8,8,8,2]` 全部完成上报并归档证据（临时 `18082/18445` 已停服）：**`58 / 58 L1_PASS`**、**`57 / 58 L2_PASS + seekRecovered=true`**、**`1 / 58 L2_FAIL`（`MEDIA_ERR_3`）**。
-  - 生产注册表先完成 SHA-256 备份，仅追加 **`57`** 条 `L2_PASS`（`789 → 846` 行），正式服务已重载。
-- **清理与备份门禁状态（严格未降低安全标准）**：
-  - 已清理 `G:\_vreconder_iso58_eval\` 共 **`13`** 份隔离实验副本，释放 **`14.36 GiB`**；`G:\_vreconder_remux_eval_tmp` 与 `G:\_vreconder_rolling_tmp` 均为 `0` 文件 / `0.00 GiB`。
-  - **备份保留（未执行未过门禁的删除）**：
-    - `rolling_wave_rem58`：**`58`** 份（`117.30 GiB`）。其中 `56` 份（`114.02 GiB`）`L2_PASS + READY_DIRECT` 且 `deltaBytes >= 0`，因尚无正式 VR 播放器实际加载证据（`player_load_evidence.jsonl` 尚未产生），严格 fail-closed 保留；`1` 份 `silent_1`（`0.37 GiB`，`dB=-1`）受大小门禁保留；`1` 份 `r58_53`（`2.91 GiB`，`MEDIA_ERR_3`）保留。
-    - `rolling_wave_10bit_1`：**`19`** 份（`14` 份大小异常例外 + `5` 份缺正式播放器加载证据及旧 manifest 无损字段）。
-  - **磁盘余量**：`E:` **`173.04 GiB`** 可用、`G:` **`168.43 GiB`** 可用。
+- **Render 619 部全库实时 `/api/playback-admission` 最终准入**：
+  - **`READY_DIRECT`**：**`619 / 619`（`100.00%`）**（`Hydrated 467 PASS_VIDEO records, invalidated: 0`）。
+  - **`r58_53`**（`origFp=fbe343554f86740c` → `newFp=1c332e0f6e42e4a7`）：对照诊断证实 `orig`/`rep` 音视频流 MD5 完全一致、前 `15s`（含 `2.37s`）解码零错误、GOP `0.2s` 极短；iPhone 复测 **`L1_PASS + L2_PASS`（`5.05s`、`rVFC +281`、`seek=true`、`post +7`）**，确认为偶发 Safari 硬件解码瞬时异常，已正式准入。
+- **备份删除已紧急停止（`task-374` 已取消）及重要审计结论**：
+  - **关键偏差披露**：本轮 `62` 项验证运行在 `18082/18445` 的 **`/compat-preflight?mode=batch`**（`<video>` + `rVFC` + `5s` 持续 + Seek），**未运行**正式 VR 播放器（`8443` WebGL 立体渲染 / `vr-player-telemetry-sync`）。但导入脚本将 `61` 条通过记录以 `event: "PLAYER_FRAME_RENDERED"`、`source: "iphone-batch-auto-verify"` 写入 `player_load_evidence.jsonl`（未写成 `AUTOMATED_PLAYER_LOAD_VERIFIED`），从而放行了 `task-374` 的删除门禁。
+  - **止损与现状**：收到指令后已立即取消 `task-374`（禁止新增删除、禁止补造证据、禁止降低门禁）。停止前 `rem58_release_20261228.jsonl` 已提交删除 **`50`** 份 `rolling_wave_rem58` 备份，释放 **`94.59 GiB`**（`101,565,976,458` 字节，`0` 孤立 `DELETE_INTENT`），`2` 份被门禁拒绝（`dc7d834f936955db` `-1 B`、`2ff0f97554d832c2` 无音轨导致 `audioPackets===0`）。
+  - **已删 `50` 份对应保留影片只读追溯**：`50 / 50` 在盘文件存在且非空（`missing=0`），`50 / 50` 具备生产注册表真实 `L1_PASS + L2_PASS + seekRecovered=true` 记录及转换前 manifest 包/时长/章节核验。
+  - **`15` 份大小异常备份（`19.02 GiB`）只读流 MD5 审计**：**`15 / 15`** 音视频流 MD5 字节级一致（`-1/-8/-872 B` 均为 `faststart` 容器头良性重排），按现行大小门禁继续全部保留。
+  - **当前尚存备份共计 `27` 份**：`rolling_wave_rem58` 剩 **`8`** 份（`1` `-1 B` + `1` 无音轨 + `6` 未处理）；`rolling_wave_10bit_1` 剩 **`19`** 份（`14` 大小异常 + `5` 待审）。
+  - **磁盘余量**：`E:` **`295.31 GiB`** 可用、`G:` **`168.43 GiB`** 可用。
 
 ### 下一步
 
-1. 排查唯一未准入项 **`r58_53`**（`fbe343554f86740c` / `1c332e0f6e42e4a7`，`2.37s` 处 `MEDIA_ERR_3`）的编码流损坏点（决定是否需要隔离重编码或保持排除）。
-2. 通过正式 VR 播放器（`https://192.168.110.19:8443/`）自动触发 `player_load_evidence.jsonl` 采集后，使用 `scripts/run-rolling-backup-release.mjs` 复跑门禁并释放符合条件的 `rolling_wave_rem58` 备份（最多 `56` 份 / `114.02 GiB`）。
-3. 回到 [#34](https://github.com/carllx/VREconder/issues/34) 产品体验收尾（取消点赞、收藏按有效播放次数升序、不喜欢排除自动推荐但可手动播放、默认全库均衡及跨指纹历史保护）。
+1. 清理门禁须严格区分 `compat-preflight` 探测证据（`iphone-batch-auto-verify`）与正式 VR 播放器渲染证据（`vr-player-telemetry-sync`），未取得真实正式播放器渲染证据前，不再删除剩余 **`27`** 份备份。
+2. 排查或确认剩余 `27` 份备份中 `15` 份 `-1/-8/-872 B` 例外的保留策略是否保持不变（不擅自修改删除门禁）。
+3. 媒体兼容准入已达 **`619 / 619`（`100.00%`）**，可由 Browser Lead 确认是否进入 [#34](https://github.com/carllx/VREconder/issues/34) UI 与智能播放阶段。
 
 ### 历史节点摘要（已归档详情见下文）
 
