@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getMediaFingerprint } from './fingerprint.mjs';
+import { isTrustedFormalPlayerLoadEvidence } from './player-load-evidence.mjs';
 
 const ALLOWED_MEDIA_EXTS = new Set(['.mp4', '.mov', '.m4v', '.mkv', '.webm']);
 const PROTECTED_NAME_RE = /manifest|ledger|registry|cache|journal|cert|key|config|log/i;
@@ -192,12 +193,7 @@ export function evaluateRollingBackupRelease(req = {}) {
       reasons.push('ADMISSION_READY_DIRECT_NOT_VERIFIED');
     }
     const pEv = checks.playerLoadEvidence;
-    const pFp = String(pEv?.fingerprintId || '').toLowerCase();
-    const pEvent = String(pEv?.event || '');
-    const pSrc = String(pEv?.source || '').trim().toUpperCase();
-    const forbiddenSources = new Set(['HTTP_206_ONLY', 'HTTP_RANGE_206', 'ADMISSION_ONLY', 'ADMISSION_CHECK', 'EXPECTED_FP_COPY']);
-    const validEvents = new Set(['PLAYER_VIDEO_LOADED', 'PLAYER_FRAME_RENDERED', 'AUTOMATED_PLAYER_LOAD_VERIFIED']);
-    if (!pEv || !req.expectedNewFp || pFp !== String(req.expectedNewFp).toLowerCase() || !validEvents.has(pEvent) || !pSrc || forbiddenSources.has(pSrc)) {
+    if (!req.expectedNewFp || !isTrustedFormalPlayerLoadEvidence(pEv, req.expectedNewFp)) {
       reasons.push('PLAYER_LOAD_EVIDENCE_MISSING_OR_INVALID');
     }
   }

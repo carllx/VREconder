@@ -19,11 +19,16 @@
   - **当前尚存备份共计 `27` 份**：`rolling_wave_rem58` 剩 **`8`** 份（`1` `-1 B` + `1` 无音轨 + `6` 未处理）；`rolling_wave_10bit_1` 剩 **`19`** 份（`14` 大小异常 + `5` 待审）。
   - **磁盘余量**：`E:` **`295.31 GiB`** 可用、`G:` **`168.43 GiB`** 可用。
 
+- **误标证据隔离与门禁安全收尾（已完成）**：
+  - `61` 条源自 `compat-preflight` 的误标记录已隔离归档至 `E:\PROJECTS\VREconder_backups\quarantined_evidence_20261228\player_load_evidence_misattributed_61.jsonl`（SHA-256 `c8681ea7f933963b146cb69c30d5110360f19584312f50f2368ad3c4895a16b5`），生产路径 `player_load_evidence.jsonl` 已清空移除。
+  - 删除门禁已收紧：`player-load-evidence.mjs` 与 `rolling-backup-gate.mjs` 强制要求 `source === 'vr-player-telemetry-sync'`、`event === 'PLAYER_FRAME_RENDERED'`、`clientMeta.telemetryType === 'telemetry_sync'`、`clientMeta.pipeline === 'vr-player-webgl'` 及正向 `rvfcPerSec`/`videoUploadsPerSec`（不允许仅凭事件名/来源字符串放行）。
+  - 回归测试全过：`test-rolling-backup-gate.mjs` **`10/10`**、`test-rolling-backup-release-runner.mjs` **`12/12`**（含原样回放 `iphone-batch-auto-verify` 误标记录负向测试）、`test-pairing-free-probe-scope.mjs` **`4/4`**、`test-issue22-rule-consistency.mjs` **`7/7`**。
+  - **媒体兼容性阶段收尾**：Render 库 **`619 / 619`（`100.00%`）`READY_DIRECT`**；剩余 **`27`** 份备份（`rolling_wave_rem58` `8` 份 + `rolling_wave_10bit_1` `19` 份）作为独立维护事项保留，本轮零新增删除。
+
 ### 下一步
 
-1. 清理门禁须严格区分 `compat-preflight` 探测证据（`iphone-batch-auto-verify`）与正式 VR 播放器渲染证据（`vr-player-telemetry-sync`），未取得真实正式播放器渲染证据前，不再删除剩余 **`27`** 份备份。
-2. 排查或确认剩余 `27` 份备份中 `15` 份 `-1/-8/-872 B` 例外的保留策略是否保持不变（不擅自修改删除门禁）。
-3. 媒体兼容准入已达 **`619 / 619`（`100.00%`）**，可由 Browser Lead 确认是否进入 [#34](https://github.com/carllx/VREconder/issues/34) UI 与智能播放阶段。
+1. 媒体兼容性与准入阶段已收尾，可正式进入 [#34](https://github.com/carllx/VREconder/issues/34) 头显 UI 与智能播放阶段。
+2. 独立维护事项：剩余 `27` 份备份仅在获取真实正式 VR WebGL 播放器遥测渲染证据后，再按现行门禁单独评估释放；`15` 份 `-1/-8/-872 B` 例外继续保持原规则不变。
 
 ### 历史节点摘要（已归档详情见下文）
 

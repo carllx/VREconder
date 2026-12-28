@@ -5,30 +5,42 @@ import { getMediaFingerprint } from './fingerprint.mjs';
 export const PLAYER_LOAD_EVIDENCE_FILENAME = 'player_load_evidence.jsonl';
 
 /**
- * Only these events prove the video was ACTUALLY loaded by a player/client.
- * HTTP 206 range probes and /api/playback-admission checks are explicitly excluded.
+ * Strictly allowlisted event & source for formal VR player rendering proof.
+ * Compat-preflight batch probes, HTTP 206 checks, and admission queries are rejected.
  */
-export const VALID_PLAYER_LOAD_EVENTS = new Set([
-  'PLAYER_VIDEO_LOADED',
-  'PLAYER_FRAME_RENDERED',
-  'AUTOMATED_PLAYER_LOAD_VERIFIED'
-]);
+export const TRUSTED_PLAYER_LOAD_EVENT = 'PLAYER_FRAME_RENDERED';
+export const TRUSTED_PLAYER_LOAD_SOURCE = 'vr-player-telemetry-sync';
+export const VALID_PLAYER_LOAD_EVENTS = new Set([TRUSTED_PLAYER_LOAD_EVENT]);
+export const TRUSTED_PLAYER_LOAD_SOURCES = new Set([TRUSTED_PLAYER_LOAD_SOURCE]);
 
-const FORBIDDEN_PROXY_SOURCES = new Set([
-  'HTTP_206_ONLY',
-  'HTTP_RANGE_206',
-  'ADMISSION_ONLY',
-  'ADMISSION_CHECK',
-  'EXPECTED_FP_COPY'
-]);
+/**
+ * Validates that a player-load evidence record came from real formal VR player
+ * telemetry_sync with positive frame cadence — never from bare event/source strings.
+ */
+export function isTrustedFormalPlayerLoadEvidence(rec, expectedFingerprintId = null) {
+  if (!rec || typeof rec !== 'object') return false;
+  const fp = String(rec.fingerprintId || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{16}$/.test(fp)) return false;
+  if (expectedFingerprintId && fp !== String(expectedFingerprintId).trim().toLowerCase()) return false;
+  if (String(rec.event || '').trim() !== TRUSTED_PLAYER_LOAD_EVENT) return false;
+  if (String(rec.source || '').trim() !== TRUSTED_PLAYER_LOAD_SOURCE) return false;
+  const meta = rec.clientMeta;
+  if (!meta || typeof meta !== 'object') return false;
+  if (meta.telemetryType !== 'telemetry_sync') return false;
+  if (meta.pipeline !== 'vr-player-webgl') return false;
+  const rvfc = Number(meta.rvfcPerSec || 0);
+  const vidUp = Number(meta.videoUploadsPerSec || 0);
+  if (!(rvfc > 0 || vidUp > 0)) return false;
+  return true;
+}
 
 export function resolvePlayerLoadEvidencePath(dataDir) {
   return path.join(path.resolve(dataDir), PLAYER_LOAD_EVIDENCE_FILENAME);
 }
 
 /**
- * Appends a single player-load evidence record using fsync for crash safety.
- * Rejects proxy sources (HTTP 206 / admission check / copied expected fingerprint).
+ * Appends a single trusted formal VR player-load evidence record using fsync.
+ * Rejects compat-preflight probes, HTTP 206, admission checks, or records lacking real telemetry proof.
  */
 export function appendPlayerLoadEvidence(dataDir, entry = {}) {
   const fingerprintId = String(entry.fingerprintId || '').trim();
@@ -46,7 +58,7 @@ export function appendPlayerLoadEvidence(dataDir, entry = {}) {
   if (!VALID_PLAYER_LOAD_EVENTS.has(event)) {
     throw new Error(`PLAYER_LOAD_INVALID_EVENT:${event}`);
   }
-  if (!source || FORBIDDEN_PROXY_SOURCES.has(source.toUpperCase())) {
+  if (!TRUSTED_PLAYER_LOAD_SOURCES.has(source)) {
     throw new Error(`PLAYER_LOAD_FORBIDDEN_SOURCE:${source || 'EMPTY'}`);
   }
   if (!Number.isFinite(Date.parse(timestamp))) {
@@ -62,6 +74,10 @@ export function appendPlayerLoadEvidence(dataDir, entry = {}) {
     clientMeta: entry.clientMeta && typeof entry.clientMeta === 'object' ? entry.clientMeta : null
   };
 
+  if (!isTrustedFormalPlayerLoadEvidence(record)) {
+    throw new Error('PLAYER_LOAD_MISSING_TELEMETRY_PROOF');
+  }
+
   const logPath = resolvePlayerLoadEvidencePath(dataDir);
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
   const fd = fs.openSync(logPath, 'a');
@@ -75,8 +91,8 @@ export function appendPlayerLoadEvidence(dataDir, entry = {}) {
 }
 
 /**
- * Finds the most recent valid, fresh player-load evidence record matching an exact fingerprintId.
- * Never infers load proof from HTTP 206, admission state, or filename alone.
+ * Finds the most recent valid, fresh formal VR player-load evidence record matching an exact fingerprintId.
+ * Never accepts compat-preflight probes, HTTP 206, admission state, or bare strings alone.
  */
 export function findLatestPlayerLoadEvidence(evidencePath, { fingerprintId, maxAgeMs = 30 * 24 * 60 * 60 * 1000, nowMs = Date.now() } = {}) {
   if (!evidencePath || !fs.existsSync(evidencePath)) return null;
@@ -97,11 +113,7 @@ export function findLatestPlayerLoadEvidence(evidencePath, { fingerprintId, maxA
     } catch {
       continue;
     }
-    if (!rec || typeof rec !== 'object') continue;
-    if (String(rec.fingerprintId || '').toLowerCase() !== targetFp) continue;
-    if (!VALID_PLAYER_LOAD_EVENTS.has(String(rec.event || ''))) continue;
-    const src = String(rec.source || '').trim().toUpperCase();
-    if (!src || FORBIDDEN_PROXY_SOURCES.has(src)) continue;
+    if (!isTrustedFormalPlayerLoadEvidence(rec, targetFp)) continue;
     const tsMs = Date.parse(rec.timestamp || '');
     if (!Number.isFinite(tsMs)) continue;
     if (nowMs - tsMs > maxAgeMs || tsMs > nowMs + 60_000) continue;
@@ -141,10 +153,17 @@ export function recordPlayerLoadFromTelemetry({ dataDir, mediaRoot, payload, now
     const rec = appendPlayerLoadEvidence(dataDir, {
       fingerprintId: fp,
       relPath: relCheck.replace(/\\/g, '/'),
-      event: 'PLAYER_FRAME_RENDERED',
-      source: 'vr-player-telemetry-sync',
+      event: TRUSTED_PLAYER_LOAD_EVENT,
+      source: TRUSTED_PLAYER_LOAD_SOURCE,
       timestamp: payload.serverTimestamp || new Date(nowMs).toISOString(),
-      clientMeta: { rvfcPerSec: rvfc, videoUploadsPerSec: vidUp, clientIp: payload.clientIp || null }
+      clientMeta: {
+        telemetryType: 'telemetry_sync',
+        pipeline: 'vr-player-webgl',
+        windowSeq: typeof payload.perf?.windowSeq === 'number' ? payload.perf.windowSeq : null,
+        rvfcPerSec: rvfc,
+        videoUploadsPerSec: vidUp,
+        clientIp: payload.clientIp || null
+      }
     });
     lastRecordedByFp.set(fp, nowMs);
     return rec;
