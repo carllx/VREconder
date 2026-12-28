@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getMediaFingerprint } from './fingerprint.mjs';
 
 export const PLAYER_LOAD_EVIDENCE_FILENAME = 'player_load_evidence.jsonl';
 
@@ -107,4 +108,47 @@ export function findLatestPlayerLoadEvidence(evidencePath, { fingerprintId, maxA
     return rec;
   }
   return null;
+}
+
+/**
+ * Automatically records real player-load evidence from an incoming VR player
+ * telemetry_sync payload when actual decoded frames were presented (rVFC/VidUp > 0).
+ * Computes fingerprintId on disk — never trusts a client-supplied fingerprint string.
+ */
+const lastRecordedByFp = new Map();
+const MIN_RECORD_INTERVAL_MS = 60_000;
+
+export function recordPlayerLoadFromTelemetry({ dataDir, mediaRoot, payload, nowMs = Date.now(), fingerprintFn = getMediaFingerprint }) {
+  try {
+    if (!payload || payload.type !== 'telemetry_sync' || !payload.mediaPath) return null;
+    const cad = payload.perf?.cadence || {};
+    const rvfc = Number(cad.rvfcPerSec || 0);
+    const vidUp = Number(cad.videoUploadsPerSec || 0);
+    if (rvfc <= 0 && vidUp <= 0) return null;
+
+    const rawRel = String(payload.mediaPath).replace(/^\/+/, '').replace(/\\/g, '/');
+    const resolvedRoot = path.resolve(mediaRoot);
+    const resolvedFile = path.resolve(resolvedRoot, rawRel);
+    const relCheck = path.relative(resolvedRoot, resolvedFile);
+    if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) return null;
+    if (!fs.existsSync(resolvedFile)) return null;
+
+    const fp = fingerprintFn(resolvedFile)?.fingerprintId;
+    if (!fp) return null;
+    const prevAt = lastRecordedByFp.get(fp) || 0;
+    if (nowMs - prevAt < MIN_RECORD_INTERVAL_MS) return null;
+
+    const rec = appendPlayerLoadEvidence(dataDir, {
+      fingerprintId: fp,
+      relPath: relCheck.replace(/\\/g, '/'),
+      event: 'PLAYER_FRAME_RENDERED',
+      source: 'vr-player-telemetry-sync',
+      timestamp: payload.serverTimestamp || new Date(nowMs).toISOString(),
+      clientMeta: { rvfcPerSec: rvfc, videoUploadsPerSec: vidUp, clientIp: payload.clientIp || null }
+    });
+    lastRecordedByFp.set(fp, nowMs);
+    return rec;
+  } catch {
+    return null;
+  }
 }

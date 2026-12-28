@@ -6,7 +6,8 @@ import path from 'node:path';
 import { getMediaFingerprint } from './src/normalization/fingerprint.mjs';
 import {
   appendPlayerLoadEvidence,
-  resolvePlayerLoadEvidencePath
+  resolvePlayerLoadEvidencePath,
+  recordPlayerLoadFromTelemetry
 } from './src/normalization/player-load-evidence.mjs';
 import { runRollingBackupReleasePlan } from './src/normalization/rolling-backup-release-runner.mjs';
 
@@ -216,7 +217,34 @@ async function run() {
     fs.rmSync(fx.tmp, { recursive: true, force: true });
   }
 
-  console.log('ALL 10/10 ROLLING-BACKUP-RELEASE-RUNNER TESTS PASSED.');
+  // 11. recordPlayerLoadFromTelemetry records only on real frame cadence and blocks path traversal
+  {
+    const fx = setupFixture();
+    const zeroFrame = recordPlayerLoadFromTelemetry({
+      dataDir: fx.dataDir,
+      mediaRoot: fx.mediaRoot,
+      payload: { type: 'telemetry_sync', mediaPath: 'sample.mp4', perf: { cadence: { rvfcPerSec: 0, videoUploadsPerSec: 0 } } }
+    });
+    assert.equal(zeroFrame, null);
+    const traversal = recordPlayerLoadFromTelemetry({
+      dataDir: fx.dataDir,
+      mediaRoot: fx.mediaRoot,
+      payload: { type: 'telemetry_sync', mediaPath: '../backups/1111222233334444.mp4', perf: { cadence: { rvfcPerSec: 30 } } }
+    });
+    assert.equal(traversal, null);
+    const real = recordPlayerLoadFromTelemetry({
+      dataDir: fx.dataDir,
+      mediaRoot: fx.mediaRoot,
+      payload: { type: 'telemetry_sync', mediaPath: 'sample.mp4', perf: { cadence: { rvfcPerSec: 30, videoUploadsPerSec: 29 } }, serverTimestamp: fx.evTime }
+    });
+    assert.ok(real);
+    assert.equal(real.fingerprintId, fx.newFp);
+    assert.equal(real.event, 'PLAYER_FRAME_RENDERED');
+    assert.equal(real.source, 'vr-player-telemetry-sync');
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+
+  console.log('ALL 11/11 ROLLING-BACKUP-RELEASE-RUNNER TESTS PASSED.');
 }
 
 run().catch(err => {

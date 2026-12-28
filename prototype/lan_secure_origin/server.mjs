@@ -13,6 +13,7 @@ import {
   getCachedVideos
 } from './src/server/cert-helper.mjs';
 import { streamVideo, getRecentRangeLifecycles, onActiveStreamCountChange } from './src/media/video-streamer.mjs';
+import { recordPlayerLoadFromTelemetry } from './src/normalization/player-load-evidence.mjs';
 import { handlePreflightRoutes, getEngineInstance, notifyPlaybackChange, checkPlaybackAdmission, isActiveBatchProbeTarget } from './src/server/preflight-router.mjs';
 import { handleProfileRoutes } from './src/server/profile-router.mjs';
 import { recordIncident } from './src/telemetry/incident-store.mjs';
@@ -317,6 +318,7 @@ export async function createVreconderServer(options = {}) {
           if (payload.type === 'telemetry_sync') {
             lastIphoneTelemetryAt = Date.now();
             latestTelemetry = payload;
+            recordPlayerLoadFromTelemetry({ dataDir, mediaRoot, payload });
             if (payload.perf && typeof payload.perf.windowSeq === 'number') {
               if (payload.perf.windowSeq !== lastLoggedPerfWindowSeq) {
                 lastLoggedPerfWindowSeq = payload.perf.windowSeq;

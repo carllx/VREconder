@@ -239,6 +239,11 @@ async function main() {
           origFp, origPath, backupPath: bakPath, backupBytes: bak.bytes, backupSha256: bak.sha256,
           backupReused: bak.reused, deltaBytes: outP.size - origP.size,
           videoPackets: outP.vPkt, audioPackets: outP.aPkt, moovLocation: moovLoc,
+          durationDeltaSec: +(outP.dur - origP.dur).toFixed(6),
+          chapterCountBefore: origP.chCnt,
+          chapterCountAfter: outP.chCnt,
+          metadataAndChaptersVerified: outP.chCnt === origP.chCnt && outP.vCnt === origP.vCnt && outP.aCnt === origP.aCnt && outP.othCnt === origP.othCnt,
+          requiresReencoding: false,
           group: it.group, subBatch: sbIdx + 1, status: 'READY_TO_SWAP', timestamp: new Date().toISOString()
         };
         manifest.entries.push(entry);
