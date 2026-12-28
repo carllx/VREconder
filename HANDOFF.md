@@ -6,35 +6,26 @@
 
 让 iPhone Safari 用户在头显内持续观看、拖动、听到声音、用手柄切片，坏片也能跳过。以新增可实际观看的独立影片数衡量恢复效果。
 
-### 最新已核实状态（2026-12-28，正式 8080/8443 实测对账）
+### 最新已核实状态（2026-12-28，正式 8080/8443 全库实测对账）
 
-- **Render 619 部全库实时 `/api/playback-admission` 对账**：
-  - **`READY_DIRECT`（正式准入）**：**`561 / 619`（`90.63%`）**（Wave 1 后 `536` + Wave 2 首批 `24` + `w2_10` 复测 `+1` = **`561`**；`Hydrated 409 PASS_VIDEO records, invalidated: 0`）。
-  - **未准入**：**`58`** 部：
-    - `UNSUPPORTED_UNKNOWN_FIX`：**`53`**（复杂/未测 HEVC 拓扑）
-    - `NEEDS_BUCKET_CERTIFICATION`：**`5`**（未认证规格 `hev1` L180）
-    - `NEEDS_DEVICE_PROBE`：**`0`**
-- **Wave 2（最后 25 部 / `83.41 GiB` 10-bit）完成情况**：
-  - 全部 **`25 / 25`** 无损重封装完成（`0` 失败、`0` 隔离，`tx_journal`=`CLEANED_UP`，累计 `rolling_wave_10bit_1` `258 / 258` `SWAPPED_OK`）。
-  - iPhone 一次扫码 `[8, 8, 8, 1]`（首轮 `24/25 L2_PASS`）+ `w2_10` 单部复测（`5.041s`、`rVFC +271`、`seekRecovered=true`、`postSeek +4`）：**`25 / 25`（`100%`）`L1_PASS + L2_PASS`**，证据均已归档，临时 `18082/18445` 已停服。
-  - 生产 `media_health_registry.jsonl` 与 `device_probe_cache.json` 先完成 SHA-256 备份，逐项追加全部 **`25`** 条 `L2_PASS`（`706 → 731` 行），正式服务已重载：`Hydrated 409 PASS_VIDEO records (invalidated: 0)`。
-  - 实时校验：Wave 2 **`25 / 25`** 在 `/api/playback-admission` 为 `READY_DIRECT` 且 `/video` 返回 `HTTP 206`。
-- **备份与安全门禁审计（已正式入库修复）**：
-  - 新增正式仓库模块：`src/normalization/player-load-evidence.mjs`（独立 `player_load_evidence.jsonl`，禁止 `HTTP_206_ONLY` / `ADMISSION_CHECK` / `EXPECTED_FP_COPY` 伪造源）、`src/normalization/rolling-backup-release-runner.mjs`（零硬编码常量，严格分离 `HTTP 206` / `READY_DIRECT` / 实际播放器加载三类证据，校验 `tx_journal.json`、未提交 `DELETE_INTENT`、`ledger.journal.ndjson` 与 manifest 无损字段）、`scripts/run-rolling-backup-release.mjs`（默认 `--dry-run`）。
-  - 加固 `src/normalization/rolling-backup-gate.mjs`（支持 `requireThreeFactProof` 与 `auditUncommittedDeleteIntents`）；回归测试：`test-rolling-backup-gate.mjs` **`10/10 PASS`**、`test-rolling-backup-release-runner.mjs` **`10/10 PASS`**。
-  - **接手发现并已止损**：前会话后台残留进程 `release-wave2-verified.mjs`（PID `27488`）在暂停指令到达前已提交删除 **`18`** 份 Wave 2 `deltaBytes >= 0` 备份（`55.01 GiB`，`0` 未提交意图），现已强制停止。当前 `rolling_wave_10bit_1` 剩余 **`19`** 份 `.mp4` 备份（Wave 1 例外 `12` 份 `12.90 GiB` + Wave 2 `-1 B` 例外 `2` 份 `5.77 GiB` + Wave 2 待审 `5` 份）。本轮未再执行任何新增删除。
-  - **历史已删备份只读追溯**：`batch1_rolling_release_20261227.jsonl`（`49/49`）、`wave1_and_redundant_release_20261228.jsonl`（`227/227`）、`wave2_release_20261228.jsonl`（`18/18`，审计时为进行中 `17/17`）全部 `DELETE_COMMITTED` 项均对应在盘保留文件 + 有效 `L1/L2 PASS` 注册记录 + 完整 `DELETE_INTENT`（`untraceable=0`、`anomaly=0`）。
-  - **磁盘余量**：`E:` **`290.35 GiB`** 可用、`G:` `168.43 GiB` 可用。
-- **剩余 `58` 部缓存分类（未修改媒体）**：
-  - `53` 部 `UNSUPPORTED_UNKNOWN_FIX`：主体为 HEVC `hev1` 含 `data:bin_data` + QuickTime 章节（`ch=2..12`，8-bit/10-bit），另有 `2` 部无音轨 `10-bit 4320×2160`。
-  - `5` 部 `NEEDS_BUCKET_CERTIFICATION`：`4` 部 `4320×2160` 8-bit `hev1` L180（`2` `moov_first`、`2` `mdat_first`）+ `1` 部 `5400×2700` 8-bit `hev1` L180（`moov_first`）。
+- **Render 619 部全库实时 `/api/playback-admission` 最终对账**：
+  - **`READY_DIRECT`（正式准入）**：**`618 / 619`（`99.84%`）**（`Hydrated 466 PASS_VIDEO records, invalidated: 0`；较 `561` 新增 **`+57`**）。
+  - **唯一未准入**：**`1 / 619`**（`NEEDS_DEVICE_PROBE`）：`r58_53`（`origFp=fbe343554f86740c` → `newFp=1c332e0f6e42e4a7`，`bin_data_ch`，`ch=13`），iPhone 实测 `L1_PASS + L2_FAIL`（`2.37s` 处发生真实解码错误 `MEDIA_ERR_3: Media failed to decode`），已 fail-closed 拦截并保留完整备份。
+- **剩余 58 部（`117.30 GiB`）正式恢复与真机验证**：
+  - 全部 **`58 / 58`** 完成无损重封装（`0` 失败、`0` 隔离，`tx_journal`=`CLEANED_UP`）：`5` 部 8-bit `hev1` L180 + `2` 部无音轨（未加静音轨）+ `51` 部 `bin_data` 章节影片（统一 **Variant B**：保留原章节包括 `ch=231`，无多余 `gpmd` 轨，写入真实 `durationDeltaSec`、`chapterCountBefore/After`、`metadataAndChaptersVerified`）。
+  - iPhone 一次扫码 `[8,8,8,8,8,8,8,2]` 全部完成上报并归档证据（临时 `18082/18445` 已停服）：**`58 / 58 L1_PASS`**、**`57 / 58 L2_PASS + seekRecovered=true`**、**`1 / 58 L2_FAIL`（`MEDIA_ERR_3`）**。
+  - 生产注册表先完成 SHA-256 备份，仅追加 **`57`** 条 `L2_PASS`（`789 → 846` 行），正式服务已重载。
+- **清理与备份门禁状态（严格未降低安全标准）**：
+  - 已清理 `G:\_vreconder_iso58_eval\` 共 **`13`** 份隔离实验副本，释放 **`14.36 GiB`**；`G:\_vreconder_remux_eval_tmp` 与 `G:\_vreconder_rolling_tmp` 均为 `0` 文件 / `0.00 GiB`。
+  - **备份保留（未执行未过门禁的删除）**：
+    - `rolling_wave_rem58`：**`58`** 份（`117.30 GiB`）。其中 `56` 份（`114.02 GiB`）`L2_PASS + READY_DIRECT` 且 `deltaBytes >= 0`，因尚无正式 VR 播放器实际加载证据（`player_load_evidence.jsonl` 尚未产生），严格 fail-closed 保留；`1` 份 `silent_1`（`0.37 GiB`，`dB=-1`）受大小门禁保留；`1` 份 `r58_53`（`2.91 GiB`，`MEDIA_ERR_3`）保留。
+    - `rolling_wave_10bit_1`：**`19`** 份（`14` 份大小异常例外 + `5` 份缺正式播放器加载证据及旧 manifest 无损字段）。
+  - **磁盘余量**：`E:` **`173.04 GiB`** 可用、`G:` **`168.43 GiB`** 可用。
 
 ### 下一步
 
-1. **待 Browser Lead / 用户授权**：剩余 **`58`** 部隔离验证已 **`13 / 13`（`100%`）通过 `L1_PASS + L2_PASS + seekRecovered=true`**（`5/5` 8-bit `hev1` L180 含 `5400×2700` 与 `mp3` 音轨、`2/2` 无音轨不加静音轨、`3/3` `bin_data` 章节 A/B 双变体全过；未修改原片与 `repair-rules.mjs`）。
-   - **关键结论**：`bin_data(text)` 与章节本身**不阻断** iOS 18.7 Safari 解码；批量恢复 `51` 部章节影片**优先采用 Variant B**（`-map 0:v -map 0:a -map_chapters 0 -c copy -tag:v hvc1 -movflags +faststart`，保留原章节且无多余 `gpmd` 轨，`dB=0/+8/+8`、`dDur=0`）；Variant A（`-map 0`）会复制生成多余 `bin_data(gpmd)` 轨，不推荐。
-   - 授权后可分批无损恢复全部 `58` 部（理论可达 `619 / 619` = `100%`），逐部保留跨盘备份、SHA-256、包/时长/章节核验及一次扫码 L1/L2 验收。
-2. 保留 `rolling_wave_10bit_1` 现有 `19` 份备份（本轮零新增删除；`14` 份 `-1/-8/-872 B` 例外继续保留）。
+1. 排查唯一未准入项 **`r58_53`**（`fbe343554f86740c` / `1c332e0f6e42e4a7`，`2.37s` 处 `MEDIA_ERR_3`）的编码流损坏点（决定是否需要隔离重编码或保持排除）。
+2. 通过正式 VR 播放器（`https://192.168.110.19:8443/`）自动触发 `player_load_evidence.jsonl` 采集后，使用 `scripts/run-rolling-backup-release.mjs` 复跑门禁并释放符合条件的 `rolling_wave_rem58` 备份（最多 `56` 份 / `114.02 GiB`）。
 3. 回到 [#34](https://github.com/carllx/VREconder/issues/34) 产品体验收尾（取消点赞、收藏按有效播放次数升序、不喜欢排除自动推荐但可手动播放、默认全库均衡及跨指纹历史保护）。
 
 ### 历史节点摘要（已归档详情见下文）
