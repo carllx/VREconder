@@ -19,11 +19,15 @@
   - iPhone 一次扫码 `[8, 8, 8, 1]` 全部 **`25 / 25`** 完成上报并归档证据（临时 `18082/18445` 已停服）：**`25 / 25 L1_PASS`**、**`24 / 25 L2_PASS`**、**`1 / 25 L2_FAIL`**。
   - 生产 `media_health_registry.jsonl` 与 `device_probe_cache.json` 先完成 SHA-256 备份，仅追加 **`24`** 条 `L2_PASS`（`706 → 730` 行），正式服务已重载：`Hydrated 408 PASS_VIDEO records (invalidated: 0)`。
   - 实时校验：Wave 2 中 `24 / 25` 在 `/api/playback-admission` 为 `READY_DIRECT` 且 `/video` 返回 `HTTP 206`；未过审的 1 部保持 fail-closed `NEEDS_DEVICE_PROBE`。
-- **备份与安全门禁审计**：
-  - **Wave 1 遗留 12 份保留例外**（`12.90 GiB`，`-1 / -8 / -872 B`）：只读流 MD5 审计 **`12 / 12`** 全部 `videoMd5Match=true`、`audioMd5Match=true`、`durDeltaSec=0`、`streamsMatch=true`；按现行大小门禁继续保留未删。
-  - **Wave 2 备份**（`25` 份，合计 `83.41 GiB`）：`2` 份 `deltaBytes=-1`（`5.77 GiB`，含 1 份 `L2_FAIL`）受大小门禁保留；`23` 份 `deltaBytes >= 0`（`77.62 GiB`）已进入 `L2_PASS + READY_DIRECT`。
-  - **重要审计发现（暂停新增删除）**：历史清理脚本 `release-wave1-and-redundant.mjs` 中，`runtimeChecks` 存在硬编码常量（`durationVerified`、`metadataAndChaptersVerified`、`historyAndPrefsVerified`、`openTransactionCount: 0`、`hasRecoveryAnomaly: false`），且 `playerLoadedFingerprintId` 仅由 `HTTP 206` 推断而非读取 `/api/playback-admission`。依据安全规则，**本轮未删除任何 Wave 2 备份**，等待修复清理脚本实证校验并获确认后再释放符合条件的 23 份（`77.62 GiB`）。
-- **磁盘余量**：`E:` `235.33 GiB` 可用、`G:` `168.43 GiB` 可用。
+- **备份与安全门禁审计（已正式入库修复）**：
+  - 新增正式仓库模块：`src/normalization/player-load-evidence.mjs`（独立 `player_load_evidence.jsonl`，禁止 `HTTP_206_ONLY` / `ADMISSION_CHECK` / `EXPECTED_FP_COPY` 伪造源）、`src/normalization/rolling-backup-release-runner.mjs`（零硬编码常量，严格分离 `HTTP 206` / `READY_DIRECT` / 实际播放器加载三类证据，校验 `tx_journal.json`、未提交 `DELETE_INTENT`、`ledger.journal.ndjson` 与 manifest 无损字段）、`scripts/run-rolling-backup-release.mjs`（默认 `--dry-run`）。
+  - 加固 `src/normalization/rolling-backup-gate.mjs`（支持 `requireThreeFactProof` 与 `auditUncommittedDeleteIntents`）；回归测试：`test-rolling-backup-gate.mjs` **`10/10 PASS`**、`test-rolling-backup-release-runner.mjs` **`10/10 PASS`**。
+  - **接手发现并已止损**：前会话后台残留进程 `release-wave2-verified.mjs`（PID `27488`）在暂停指令到达前已提交删除 **`18`** 份 Wave 2 `deltaBytes >= 0` 备份（`55.01 GiB`，`0` 未提交意图），现已强制停止。当前 `rolling_wave_10bit_1` 剩余 **`19`** 份 `.mp4` 备份（Wave 1 例外 `12` 份 `12.90 GiB` + Wave 2 `-1 B` 例外 `2` 份 `5.77 GiB` + Wave 2 待审 `5` 份）。本轮未再执行任何新增删除。
+  - **历史已删备份只读追溯**：`batch1_rolling_release_20261227.jsonl`（`49/49`）、`wave1_and_redundant_release_20261228.jsonl`（`227/227`）、`wave2_release_20261228.jsonl`（`18/18`，审计时为进行中 `17/17`）全部 `DELETE_COMMITTED` 项均对应在盘保留文件 + 有效 `L1/L2 PASS` 注册记录 + 完整 `DELETE_INTENT`（`untraceable=0`、`anomaly=0`）。
+  - **磁盘余量**：`E:` **`290.35 GiB`** 可用、`G:` `168.43 GiB` 可用。
+- **剩余 `58` 部缓存分类（未修改媒体）**：
+  - `53` 部 `UNSUPPORTED_UNKNOWN_FIX`：主体为 HEVC `hev1` 含 `data:bin_data` + QuickTime 章节（`ch=2..12`，8-bit/10-bit），另有 `2` 部无音轨 `10-bit 4320×2160`。
+  - `5` 部 `NEEDS_BUCKET_CERTIFICATION`：`4` 部 `4320×2160` 8-bit `hev1` L180（`2` `moov_first`、`2` `mdat_first`）+ `1` 部 `5400×2700` 8-bit `hev1` L180（`moov_first`）。
 
 ### 下一步
 

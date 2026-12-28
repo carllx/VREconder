@@ -182,8 +182,25 @@ export function evaluateRollingBackupRelease(req = {}) {
     }
   }
 
-  // Guard 7: Player live load proof, lossless invariant, history/prefs, and clean transaction state
+  // Guard 7: Player live load proof, three-fact separation, lossless invariant, history/prefs, and clean transaction state
   const checks = req.runtimeChecks || {};
+  if (req.requireThreeFactProof === true) {
+    if (checks.httpRangeStatus !== 206) {
+      reasons.push('HTTP_RANGE_206_NOT_VERIFIED');
+    }
+    if (checks.admissionVerified !== true || checks.admissionClassification !== 'READY_DIRECT') {
+      reasons.push('ADMISSION_READY_DIRECT_NOT_VERIFIED');
+    }
+    const pEv = checks.playerLoadEvidence;
+    const pFp = String(pEv?.fingerprintId || '').toLowerCase();
+    const pEvent = String(pEv?.event || '');
+    const pSrc = String(pEv?.source || '').trim().toUpperCase();
+    const forbiddenSources = new Set(['HTTP_206_ONLY', 'HTTP_RANGE_206', 'ADMISSION_ONLY', 'ADMISSION_CHECK', 'EXPECTED_FP_COPY']);
+    const validEvents = new Set(['PLAYER_VIDEO_LOADED', 'PLAYER_FRAME_RENDERED', 'AUTOMATED_PLAYER_LOAD_VERIFIED']);
+    if (!pEv || !req.expectedNewFp || pFp !== String(req.expectedNewFp).toLowerCase() || !validEvents.has(pEvent) || !pSrc || forbiddenSources.has(pSrc)) {
+      reasons.push('PLAYER_LOAD_EVIDENCE_MISSING_OR_INVALID');
+    }
+  }
   if (checks.playerLoadedFingerprintId !== req.expectedNewFp || !req.expectedNewFp) {
     reasons.push('PLAYER_NOT_LOADED_REPAIRED_FP');
   }
@@ -205,6 +222,36 @@ export function evaluateRollingBackupRelease(req = {}) {
     backupSha256: actualSha256,
     actualRetainedFp
   };
+}
+
+/**
+ * Inspects an append-only rolling deletion audit log for crash-interrupted intents
+ * (DELETE_INTENT without a matching DELETE_COMMITTED for the same backupPath + backupSha256).
+ */
+export function auditUncommittedDeleteIntents(deletionLogPath) {
+  if (!deletionLogPath || !fs.existsSync(deletionLogPath)) {
+    return { uncommittedCount: 0, uncommitted: [] };
+  }
+  const intents = new Map();
+  const committed = new Set();
+  const lines = fs.readFileSync(deletionLogPath, 'utf8').split(/\r?\n/).filter(Boolean);
+  for (const line of lines) {
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      return { uncommittedCount: 1, uncommitted: [{ error: 'CORRUPT_AUDIT_LOG_LINE' }] };
+    }
+    if (!rec.backupPath || !rec.backupSha256) continue;
+    const key = `${normalizeAbs(rec.backupPath)}|${String(rec.backupSha256).toLowerCase()}`;
+    if (rec.phase === 'DELETE_INTENT') intents.set(key, rec);
+    if (rec.phase === 'DELETE_COMMITTED') committed.add(key);
+  }
+  const uncommitted = [];
+  for (const [key, rec] of intents.entries()) {
+    if (!committed.has(key)) uncommitted.push({ backupPath: rec.backupPath, origFp: rec.origFp, newFp: rec.newFp });
+  }
+  return { uncommittedCount: uncommitted.length, uncommitted };
 }
 
 /**
